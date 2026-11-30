@@ -99,7 +99,7 @@ summary:
 
 slurm:
   partition: "short"                     # TODO: cluster partition
-  account: ""
+  account: "funk"
   mail_user: ""
   extra_lines: []                   # e.g. ["module load freesurfer"]
   steps:
