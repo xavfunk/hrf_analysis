@@ -226,3 +226,33 @@ def test_group_step(prepped):
     assert {"icc1", "sd_between", "sd_within"} <= set(rel.columns) and len(rel)
     figs = list((s["paths"]["output"] / "figures" / "group").glob("*.png"))
     assert any(f.name.endswith("_hrf.png") for f in figs) and any(f.name.endswith("_metrics.png") for f in figs)
+
+
+def test_conditions_loading_and_stats(settings, tmp_path):
+    from hrf_analysis.group import attach_conditions, condition_stats, load_conditions, subject_condition_means
+
+    csv = tmp_path / "rand.csv"
+    csv.write_text(",ses-01,ses-02,ses-03,ses-04,ses-00\n"
+                   "sub-01,placebo,5 mg,10 mg,,none\n"
+                   "sub-02,10 mg,placebo,5 mg,10 mg,none\n"
+                   "sub-03,5 mg,10 mg,placebo,,none\n")
+    s = copy.deepcopy(settings)
+    s["group"] = {"conditions_file": str(csv), "condition_label": "dose",
+                  "condition_order": ["placebo", "5 mg", "10 mg"], "condition_reference": "placebo",
+                  "condition_ignore": ["none"]}
+    cond, cfg = load_conditions(s)
+    assert len(cond) == 10 and set(cond.dose) == {"placebo", "5 mg", "10 mg"}   # ses-00 'none' dropped
+    rows = []
+    for sub, ses, dose in cond.itertuples(index=False):
+        peak = {"placebo": 5.0, "5 mg": 6.0, "10 mg": 7.0}[dose] + (0.5 if ses == "ses-04" else 0.0)
+        rows.append({"stream": "fir", "sub": sub, "ses": ses, "target": "V1", "aggregation": "average_before",
+                     "peak": peak, "time_to_peak": 5.0, "fwhm": 4.0, "undershoot": -1.0})
+    rows.append({"stream": "fir", "sub": "sub-09", "ses": "ses-01", "target": "V1", "aggregation": "average_before",
+                 "peak": 1.0, "time_to_peak": 5.0, "fwhm": 4.0, "undershoot": -1.0})   # no assignment
+    mt = attach_conditions(pd.DataFrame(rows), cond, "dose")
+    assert mt.loc[mt["sub"] == "sub-09", "dose"].isna().all()
+    sm = subject_condition_means(mt, "dose")
+    assert sm.loc[(sm["sub"] == "sub-02") & (sm.dose == "10 mg"), "peak"].item() == pytest.approx(7.25)
+    st = condition_stats(mt, cfg).set_index(["metric", "dose"])
+    assert st.loc[("peak", "5 mg"), "diff_vs_ref"] == pytest.approx(1.0)
+    assert st.loc[("peak", "10 mg"), "n_pairs"] == 3

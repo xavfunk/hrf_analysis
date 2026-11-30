@@ -24,6 +24,7 @@ Edit `settings.yml` (at least `paths.derivatives` and `slurm.partition`), or ove
 | `glmsingle` | session | `glmsingle/`: HRF index (1-based), R², mean/single-trial betas, noise pool; region table |
 | `summarize` | subject | `summary/`: tidy timecourse + metrics tables (all targets × aggregations × streams × sessions), per-voxel metric maps; `figures/` |
 | `group` | all subjects | `group/`: concatenated tables + reliability (between/within-subject SD, ICC(1) over sessions); `figures/group/`: per region target, group HRF curves, metrics per subject (dots = sessions), reliability, FIR vs GLMsingle agreement |
+|  |  | with `group.conditions_file` (e.g. `randomization_CTS.csv`): sessions get a `dose` label; extra figures `*_hrf_by-dose.png`, `*_metrics_by-dose.png` (paired, vs placebo), dose-coloured stream agreement, `desc-conditions.tsv` (per-dose means, paired differences vs reference, uncorrected t-tests), and dose-adjusted ICC in `desc-reliability.tsv` |
 
 ```bash
 just sessions                                   # what was found

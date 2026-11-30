@@ -6,6 +6,15 @@ Outputs: ``<output>/group/`` tables and ``<output>/figures/group/`` figures, one
 Reliability per metric (target x stream x aggregation): between-subject SD of the subject means, within-subject SD
 across sessions (pooled), and a one-way random-effects ICC(1) with sessions as repeated measurements (unbalanced
 designs handled with the usual k0 correction).
+
+Session conditions (``group.conditions_file``, e.g. the drug randomisation): a wide CSV with subjects as rows and
+sessions as columns. Each session gets a condition label (column ``group.condition_label``, default ``dose``).
+Sessions of the same condition within a subject are averaged before group statistics. With conditions:
+- reliability is also reported after removing the group-mean condition effect (``icc1_adjusted``), since sessions
+  differ in condition;
+- ``desc-conditions.tsv`` gives per-condition group means and paired differences against the reference condition
+  (paired t-test over subjects with both, uncorrected);
+- extra figures split curves and metrics by condition.
 """
 
 from __future__ import annotations
@@ -15,7 +24,7 @@ import logging
 import numpy as np
 import pandas as pd
 
-from .config import out_dir
+from .config import REPO_ROOT, out_dir
 
 log = logging.getLogger(__name__)
 
@@ -54,6 +63,93 @@ def collect(settings: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
     return tc, mt
 
 
+def load_conditions(settings: dict) -> tuple[pd.DataFrame | None, dict]:
+    """Session -> condition table from ``group.conditions_file`` (wide CSV: subjects x sessions).
+
+    Returns (long table with columns sub, ses, <label>; or None if not configured) and the condition settings.
+    """
+    from pathlib import Path
+
+    g = settings.get("group") or {}
+    cfg = {"label": g.get("condition_label", "dose"), "order": list(g.get("condition_order") or []),
+           "reference": g.get("condition_reference"), "ignore": set(g.get("condition_ignore") or [])}
+    f = g.get("conditions_file")
+    if not f:
+        return None, cfg
+    path = Path(f).expanduser()
+    if not path.is_absolute():
+        path = REPO_ROOT / path
+    if not path.exists():
+        raise FileNotFoundError(f"group.conditions_file not found: {path}")
+    wide = pd.read_csv(path, index_col=0, dtype=str)
+    long = (wide.rename_axis("sub").reset_index()
+            .melt(id_vars="sub", var_name="ses", value_name=cfg["label"]).dropna())
+    long[cfg["label"]] = long[cfg["label"]].str.strip()
+    long = long[~long[cfg["label"]].isin(cfg["ignore"]) & (long[cfg["label"]] != "")]
+    if not cfg["order"]:
+        cfg["order"] = sorted(long[cfg["label"]].unique())
+    unknown = set(long[cfg["label"]]) - set(cfg["order"])
+    if unknown:
+        raise ValueError(f"conditions {sorted(unknown)} in {path.name} are not in group.condition_order")
+    if cfg["reference"] and cfg["reference"] not in cfg["order"]:
+        raise ValueError(f"group.condition_reference {cfg['reference']!r} not in group.condition_order")
+    log.info("conditions from %s: %d sessions, %s", path.name, len(long),
+             long[cfg["label"]].value_counts().to_dict())
+    return long.reset_index(drop=True), cfg
+
+
+def attach_conditions(df: pd.DataFrame, cond: pd.DataFrame | None, label: str) -> pd.DataFrame:
+    """Add the condition column to a table with sub/ses columns; warn about sessions without an assignment."""
+    if cond is None:
+        return df
+    out = df.merge(cond, on=["sub", "ses"], how="left")
+    missing = out.loc[out[label].isna(), ["sub", "ses"]].drop_duplicates()
+    if len(missing):
+        log.warning("no %s assigned for %d session(s), excluded from %s splits: %s", label, len(missing), label,
+                    ", ".join(f"{a} {b}" for a, b in missing.itertuples(index=False)))
+    return out
+
+
+def subject_condition_means(mt: pd.DataFrame, label: str) -> pd.DataFrame:
+    """Region-target metrics averaged over sessions of the same condition within a subject."""
+    d = mt[(mt.aggregation != "voxel") & mt[label].notna()]
+    keys = ["target", "stream", "aggregation", "sub", label]
+    dup = d.groupby(keys).ses.nunique()
+    dup = dup[dup > 1].reset_index()[["sub", label]].drop_duplicates()
+    if len(dup):
+        log.info("averaging repeated sessions of the same %s within subject: %s", label,
+                 ", ".join(f"{a} ({b})" for a, b in dup.itertuples(index=False)))
+    return d.groupby(keys, as_index=False)[list(METRICS)].mean()
+
+
+def condition_stats(mt: pd.DataFrame, cfg: dict) -> pd.DataFrame:
+    """Per condition: group mean +- SEM over subjects; paired difference vs the reference condition."""
+    from scipy import stats
+
+    label, ref = cfg["label"], cfg["reference"]
+    sm = subject_condition_means(mt, label)
+    rows = []
+    for (target, stream, agg), d in sm.groupby(["target", "stream", "aggregation"]):
+        for m in METRICS:
+            w = d.pivot_table(index="sub", columns=label, values=m)
+            for c in cfg["order"]:
+                if c not in w:
+                    continue
+                v = w[c].dropna()
+                row = {"target": target, "stream": stream, "aggregation": agg, "metric": m, label: c,
+                       "n": len(v), "mean": v.mean(), "sem": v.std(ddof=1) / np.sqrt(len(v)) if len(v) > 1 else np.nan}
+                if ref and c != ref and ref in w:
+                    pair = w[[c, ref]].dropna()
+                    diff = pair[c] - pair[ref]
+                    row.update({"ref": ref, "n_pairs": len(pair), "diff_vs_ref": diff.mean(),
+                                "sem_diff": diff.std(ddof=1) / np.sqrt(len(diff)) if len(diff) > 1 else np.nan})
+                    if len(pair) > 2:
+                        t, pv = stats.ttest_rel(pair[c], pair[ref])
+                        row.update({"t": t, "p_uncorrected": pv})
+                rows.append(row)
+    return pd.DataFrame(rows)
+
+
 def icc1(df: pd.DataFrame, value: str, subject: str = "sub") -> tuple[float, float, float, int]:
     """One-way random-effects ICC(1) for unbalanced repeated measures.
 
@@ -78,16 +174,22 @@ def icc1(df: pd.DataFrame, value: str, subject: str = "sub") -> tuple[float, flo
     return float(icc), sd_between, float(np.sqrt(msw)), k
 
 
-def reliability(mt: pd.DataFrame) -> pd.DataFrame:
+def reliability(mt: pd.DataFrame, label: str | None = None) -> pd.DataFrame:
+    """ICC(1) across sessions; with ``label`` also after removing the group-mean condition effect."""
     rows = []
     region = mt[mt.aggregation != "voxel"]
     for (target, stream, agg), d in region.groupby(["target", "stream", "aggregation"]):
         for m in METRICS:
             icc, sdb, sdw, n = icc1(d, m)
-            rows.append({"target": target, "stream": stream, "aggregation": agg, "metric": m,
-                         "group_mean": d.groupby("sub")[m].mean().mean(), "sd_between": sdb, "sd_within": sdw,
-                         "icc1": icc, "n_subjects": d["sub"].nunique(), "n_subjects_repeated": n,
-                         "n_sessions": len(d)})
+            row = {"target": target, "stream": stream, "aggregation": agg, "metric": m,
+                   "group_mean": d.groupby("sub")[m].mean().mean(), "sd_between": sdb, "sd_within": sdw,
+                   "icc1": icc, "n_subjects": d["sub"].nunique(), "n_subjects_repeated": n, "n_sessions": len(d)}
+            if label and label in d and d[label].notna().any():
+                dd = d[d[label].notna()].copy()
+                dd[m] = dd[m] - dd.groupby(label)[m].transform("mean")
+                icc_a, _, sdw_a, _ = icc1(dd, m)
+                row.update({"icc1_adjusted": icc_a, "sd_within_adjusted": sdw_a})
+            rows.append(row)
     return pd.DataFrame(rows)
 
 
@@ -200,22 +302,33 @@ def plot_reliability(rel: pd.DataFrame, target: str, out, title="") -> None:
     plt.close(fig)
 
 
-def plot_stream_agreement(mt: pd.DataFrame, target: str, out, title="") -> None:
-    """FIR vs GLMsingle per metric, one dot per subject x session."""
+def plot_stream_agreement(mt: pd.DataFrame, target: str, out, title="", cfg: dict | None = None) -> None:
+    """FIR vs GLMsingle per metric, one dot per subject x session (coloured by condition if available)."""
     plt = _plt()
     d = mt[(mt.target == target) & (mt.aggregation != "voxel")]
     agg = "average_before" if "average_before" in set(d.aggregation) else (d.aggregation.iloc[0] if len(d) else None)
     if agg is None:
         return
     d = d[d.aggregation == agg]
-    w = d.pivot_table(index=["sub", "ses"], columns="stream", values=list(METRICS))
+    label = cfg["label"] if cfg and cfg["label"] in d else None
+    idx = ["sub", "ses"] + ([label] if label else [])
+    w = d.fillna({label: "unassigned"}) if label else d
+    w = w.pivot_table(index=idx, columns="stream", values=list(METRICS))
     if "fir" not in w.columns.get_level_values(1) or "glmsingle" not in w.columns.get_level_values(1):
         return
     fig, axes = plt.subplots(1, len(METRICS), figsize=(3.4 * len(METRICS), 3.4), squeeze=False)
     for ax, m in zip(axes[0], METRICS):
         xf, yg = w[(m, "fir")], w[(m, "glmsingle")]
         ok = xf.notna() & yg.notna()
-        ax.scatter(xf[ok], yg[ok], s=14, color="k", alpha=0.7)
+        if label:
+            cols = _condition_colors(cfg["order"])
+            labs = w.index.get_level_values(label)
+            for c in [*cfg["order"], "unassigned"]:
+                sel = ok & (labs == c)
+                if sel.any():
+                    ax.scatter(xf[sel], yg[sel], s=14, color=cols.get(c, "k"), alpha=0.8, label=c)
+        else:
+            ax.scatter(xf[ok], yg[ok], s=14, color="k", alpha=0.7)
         if ok.any():
             lo, hi = np.nanmin([xf[ok].min(), yg[ok].min()]), np.nanmax([xf[ok].max(), yg[ok].max()])
             pad = 0.05 * (hi - lo + 1e-9)
@@ -223,6 +336,8 @@ def plot_stream_agreement(mt: pd.DataFrame, target: str, out, title="") -> None:
             if ok.sum() > 2:
                 ax.text(0.04, 0.92, f"r = {np.corrcoef(xf[ok], yg[ok])[0, 1]:.2f}", transform=ax.transAxes, fontsize=8)
         ax.set(xlabel=f"FIR {METRIC_LABELS[m]}", ylabel="GLMsingle")
+    if label:
+        axes[0, 0].legend(frameon=False, fontsize=7, loc="lower right")
     fig.suptitle(f"{title} ({agg.replace('_', ' ')}; dots = subject x session)")
     fig.tight_layout()
     fig.savefig(out, dpi=120)
@@ -231,12 +346,19 @@ def plot_stream_agreement(mt: pd.DataFrame, target: str, out, title="") -> None:
 
 def run_group(settings: dict) -> None:
     tc, mt = collect(settings)
+    cond, cfg = load_conditions(settings)
+    label = cfg["label"] if cond is not None else None
+    tc, mt = attach_conditions(tc, cond, cfg["label"]), attach_conditions(mt, cond, cfg["label"])
     gd = group_dir(settings)
     task = settings["data"]["task"]
     tc.to_csv(gd / f"group_task-{task}_desc-timecourses.tsv", sep="\t", index=False)
     mt.to_csv(gd / f"group_task-{task}_desc-metrics.tsv", sep="\t", index=False)
-    rel = reliability(mt)
+    rel = reliability(mt, label)
     rel.to_csv(gd / f"group_task-{task}_desc-reliability.tsv", sep="\t", index=False)
+    cstats = None
+    if label:
+        cstats = condition_stats(mt, cfg)
+        cstats.to_csv(gd / f"group_task-{task}_desc-conditions.tsv", sep="\t", index=False)
     n_sub = mt["sub"].nunique()
     log.info("group: %d subjects, %d sessions, %d targets", n_sub, mt[["sub", "ses"]].drop_duplicates().shape[0],
              mt.target.nunique())
@@ -249,5 +371,105 @@ def run_group(settings: dict) -> None:
         plot_group_curves(tc, t, f"{pre}_hrf.png", title)
         plot_group_metrics(mt, t, f"{pre}_metrics.png", title)
         plot_reliability(rel, t, f"{pre}_reliability.png", title)
-        plot_stream_agreement(mt, t, f"{pre}_streams.png", title)
+        plot_stream_agreement(mt, t, f"{pre}_streams.png", title, cfg if label else None)
+        if label:
+            plot_curves_by_condition(tc, t, cfg, f"{pre}_hrf_by-{label}.png", title)
+            plot_metrics_by_condition(mt, cstats, t, cfg, f"{pre}_metrics_by-{label}.png", title)
     log.info("group figures for %d targets -> %s", len(targets), fig_dir)
+
+
+# ---------------------------------------------------------------------------
+# Condition split
+# ---------------------------------------------------------------------------
+def _condition_colors(order):
+    import matplotlib
+
+    cmap = matplotlib.colormaps["viridis"]
+    cols = {c: cmap(x) for c, x in zip(order, np.linspace(0.05, 0.85, max(len(order), 2)))}
+    if order and order[0].lower() in ("placebo", "none", "baseline", "control"):
+        cols[order[0]] = (0.45, 0.45, 0.45, 1.0)
+    return cols
+
+
+def plot_curves_by_condition(tc: pd.DataFrame, target: str, cfg: dict, out, title="") -> None:
+    """Group mean +- SEM per condition (rows: stream, columns: aggregation); subject = mean of its sessions."""
+    plt = _plt()
+    label, order = cfg["label"], cfg["order"]
+    d = tc[(tc.target == target) & (tc.fold == "all") & (tc.condition == 0) & tc[label].notna()]
+    aggs = [a for a in ("average_before", "average_after") if a in set(d.aggregation)]
+    streams = [s for s in STREAM_STYLE if s in set(d.stream)]
+    if not aggs or not streams:
+        return
+    cols = _condition_colors(order)
+    fig, axes = plt.subplots(len(streams), len(aggs), figsize=(5.5 * len(aggs), 3.8 * len(streams)),
+                             sharey=True, squeeze=False)
+    for i, stream in enumerate(streams):
+        for j, agg in enumerate(aggs):
+            ax = axes[i, j]
+            s = d[(d.stream == stream) & (d.aggregation == agg)]
+            for c in order:
+                sc = s[s[label] == c]
+                if sc.empty:
+                    continue
+                subj = sc.groupby(["sub", "time"])["value"].mean().unstack("time")
+                mean = subj.mean(0)
+                sem = subj.std(0, ddof=1) / np.sqrt(len(subj)) if len(subj) > 1 else mean * np.nan
+                ax.plot(mean.index, mean.values, color=cols[c], lw=2, ls=STREAM_STYLE[stream]["ls"],
+                        label=f"{c} (n={len(subj)})")
+                ax.fill_between(mean.index, mean - sem, mean + sem, color=cols[c], alpha=0.2, lw=0)
+            fir_t = d[d.stream == "fir"].time
+            if len(fir_t):
+                ax.set_xlim(fir_t.min() - 0.5, fir_t.max() + 0.5)
+            ax.axhline(0, color="k", lw=0.5)
+            ax.axvline(0, color="k", lw=0.5)
+            ax.set_title(f"{STREAM_STYLE[stream]['label']}, {agg.replace('_', ' ')}")
+            if i == len(streams) - 1:
+                ax.set_xlabel("time from onset (s)")
+            if j == 0:
+                ax.set_ylabel("% signal change")
+            ax.legend(frameon=False, fontsize=8)
+    fig.suptitle(title)
+    fig.tight_layout()
+    fig.savefig(out, dpi=120)
+    plt.close(fig)
+
+
+def plot_metrics_by_condition(mt: pd.DataFrame, stats_df: pd.DataFrame, target: str, cfg: dict, out,
+                              title="") -> None:
+    """Metric per condition: grey line per subject (paired), group mean +- SEM; p vs reference above each bar."""
+    plt = _plt()
+    label, order, ref = cfg["label"], cfg["order"], cfg["reference"]
+    sm = subject_condition_means(mt[mt.target == target], label)
+    if sm.empty:
+        return
+    agg = "average_before" if "average_before" in set(sm.aggregation) else sm.aggregation.iloc[0]
+    sm = sm[sm.aggregation == agg]
+    streams = [s for s in STREAM_STYLE if s in set(sm.stream)]
+    cols = _condition_colors(order)
+    x = {c: i for i, c in enumerate(order)}
+    fig, axes = plt.subplots(len(streams), len(METRICS), figsize=(3.4 * len(METRICS), 3.3 * len(streams)),
+                             squeeze=False)
+    for i, stream in enumerate(streams):
+        s = sm[sm.stream == stream]
+        st = stats_df[(stats_df.target == target) & (stats_df.stream == stream) & (stats_df.aggregation == agg)]
+        for j, m in enumerate(METRICS):
+            ax = axes[i, j]
+            w = s.pivot_table(index="sub", columns=label, values=m).reindex(columns=[c for c in order if c in set(s[label])])
+            for _, row in w.iterrows():
+                ax.plot([x[c] for c in w.columns], row.values, color="0.7", lw=0.8, marker="o", ms=2.5, zorder=1)
+            for c in w.columns:
+                v = w[c].dropna()
+                sem = v.std(ddof=1) / np.sqrt(len(v)) if len(v) > 1 else np.nan
+                ax.errorbar(x[c], v.mean(), yerr=sem, color=cols[c], marker="s", ms=7, capsize=4, lw=2, zorder=3)
+                srow = st[(st.metric == m) & (st[label] == c)]
+                if ref and c != ref and len(srow) and "p_uncorrected" in srow and np.isfinite(srow.p_uncorrected.iloc[0]):
+                    ax.annotate(f"p={srow.p_uncorrected.iloc[0]:.2g}", (x[c], 1.0), xycoords=("data", "axes fraction"),
+                                ha="center", va="top", fontsize=7)
+            ax.set_xticks(range(len(order)), order)
+            ax.set_xlim(-0.5, len(order) - 0.5)
+            ax.set_title(f"{STREAM_STYLE[stream]['label']}: {METRIC_LABELS[m]}", fontsize=9)
+    ref_txt = f"; p: paired t vs {ref}, uncorrected" if ref else ""
+    fig.suptitle(f"{title} ({agg.replace('_', ' ')}; grey = subjects{ref_txt})")
+    fig.tight_layout()
+    fig.savefig(out, dpi=120)
+    plt.close(fig)

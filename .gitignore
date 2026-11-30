@@ -1,5 +1,7 @@
 # data: never commit (21 GB locally, participant data) — inputs and outputs live on the cluster
 derivatives/
+randomization_CTS.csv
+
 
 # environments, caches, build artefacts
 .pixi/

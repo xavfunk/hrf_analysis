@@ -85,6 +85,14 @@ targets:
   # - {name: V1_after,   selection: roi, roi: V1, aggregation: average_after}
   # - {name: V1_top500,  selection: roi_topk, roi: V1, metric: fir_cvr2, k: 500, aggregation: average_before}
 
+group:
+  # Session -> condition assignment (wide CSV: subjects x sessions), relative to the repo root; null to disable
+  conditions_file: randomization_CTS.csv
+  condition_label: dose
+  condition_order: [placebo, 5 mg, 10 mg]
+  condition_reference: placebo          # paired differences are computed against this condition
+  condition_ignore: [none]              # labels treated as "no condition" (e.g. ses-00)
+
 summary:
   upsample_dt: 0.1                  # s, for HRF metrics (cubic spline)
   plots: true
