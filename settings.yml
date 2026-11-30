@@ -99,9 +99,9 @@ summary:
 
 slurm:
   partition: "short"                     # TODO: cluster partition
-  account: "funk"
+  account: ""
   mail_user: ""
-  extra_lines: []                   # e.g. ["module load freesurfer"]
+  extra_lines: ["module load pixi"]                   # e.g. ["module load freesurfer"]
   steps:
     masks:     {time: "00:30:00", mem: 8G,  cpus: 1}
     confounds: {time: "00:30:00", mem: 16G, cpus: 2}
