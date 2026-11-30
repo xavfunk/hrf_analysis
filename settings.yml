@@ -1,0 +1,103 @@
+project_name: hrf_analysis
+
+# ---------------------------------------------------------------------------
+# Paths. ${key} refers to another key in this block (resolved in order).
+# Override any value on the command line, e.g.
+#   python -m hrf_analysis fir --sub 19 --ses 01 --set paths.derivatives=/my/derivs
+# ---------------------------------------------------------------------------
+paths:
+  derivatives: /data1/projects/dumoulinlab/Lab_members/Xaver/sm-ND/derivatives   # TODO: confirm for this dataset / cluster
+  aot_prep: ${derivatives}/aot_prep
+  design_matrices: ${derivatives}/design_matrices
+  freesurfer: ${derivatives}/freesurfer                                           # contains sub-XX/mri/aseg.mgz
+  rois: ${derivatives}/rois                                                       # ROI masks (provided later)
+  output: ${derivatives}/hrf_analysis
+  logs: ${output}/logs
+
+data:
+  task: HRF
+  rec: nordicstc
+  space: T1w
+  res: 1p25mm
+  bold_suffix: transform-affine     # trailing entity after res-<res>; '' if none
+  tr: 1.6
+  stimdur: 1.6                      # seconds
+  sub_zfill: 2                      # sub-19 (prf_analysis uses 3: sub-019)
+  # Design matrices have 160 rows. If the BOLD has 160 - n_dummies volumes, the first n_dummies design rows
+  # are dropped; any other mismatch is an error.
+  n_dummies: 4
+  min_mean_fraction: 0.02          # per session, voxels with mean EPI below this x brain median are dropped
+  onset_shift_s: 0.0                # added to all onsets (e.g. to account for the slice-timing reference)
+  exclude: {}                       # e.g. {"19": ["ses-02_run-03"]}
+
+masks:
+  method: python                    # python | freesurfer_cli (needs mri_binarize / mri_convert on PATH)
+  erode: 3                          # erosion iterations of the WM+CSF mask (in FreeSurfer 1 mm space, as in prf_analysis)
+  # FreeSurfer aseg labels (from prf_analysis/AOTprf/mriconvert_fsmask2fiducial.py)
+  csf_labels: [4, 5, 14, 15, 24, 43, 44]
+  wm_labels: [2, 41, 251, 252, 253, 254, 255]
+  brain: aseg                       # aseg (aseg > 0, resampled to BOLD) | epi (nilearn compute_epi_mask on mean BOLD)
+  brain_dilate: 1                   # dilation iterations of the brain mask in BOLD space
+  # ROI masks (voxel space, same grid as BOLD or resampled with nearest neighbour).
+  # {sub} = sub-XX, {roi} = ROI name. Missing ROIs are skipped with a warning.
+  roi_pattern: "{sub}/{sub}_space-T1w_res-1p25mm_roi-{roi}_mask.nii.gz"
+
+confounds:
+  n_acompcor: 9
+  highpass_hz: 0.01                 # DCT high-pass, both for aCompCor pre-filtering and as drift regressors in the FIR model
+  strategy: in_model                # in_model (aCompCor as nuisance columns in the FIR design) | preclean (aCompCor regressed
+                                    # out first). Intercept + DCT drift are always in the FIR model.
+  orthogonalize: none               # none | canonical (prf_analysis: vs HRF-convolved regressor + intercept) | fir_design
+
+psc:
+  method: run_mean                  # run_mean: 100 * (y / mean_run - 1)
+
+fir:
+  window_s: [-3.2, 24.0]            # interval around onset; one FIR bin per TR
+  fit_mask: brain                   # mask over which voxelwise FIR is fitted (brain | <roi name>)
+  voxel_chunk: 50000
+
+glmsingle:
+  noise_pool: wmcsf                 # wmcsf (eroded WM+CSF mask replaces the GLMdenoise noise pool) | default
+  noise_pool_r2_cut: null           # null: whole WM/CSF mask; number (%): additionally require ON/OFF R2 below this
+  fit_mask: brain                   # must contain the WM/CSF voxels when noise_pool == wmcsf
+  wantlibrary: 1
+  wantglmdenoise: 1
+  wantfracridge: 1
+  n_pcs: 10
+  save_figures: true              # GLMsingle's own figures + map mosaics -> figures/sub-XX/<prefix>_glmsingle/
+  figure_r2_thr: 10               # R2 (%) above which HRF index / ridge fraction are shown in the map figures
+  keep_raw: false                 # keep GLMsingle's raw TYPED/RUNWISEFIR .npy (~400 MB/session); all used fields are extracted
+
+# Targets: selection x aggregation.
+#   selection:   all_in_mask (mask: brain | <roi>), roi (roi: <name>), roi_topk (roi, metric, k), threshold (metric, thr[, roi])
+#   aggregation: voxel | average_before | average_after
+#   metric:      fir_cvr2 | fir_r2 | glmsingle_r2 | path to a NIfTI pattern with {sub}/{ses}
+#   metric_source (for fir_*/glmsingle_*): other_sessions (default, avoids double dipping) | same_session
+#   exclude_low_intensity: <pct>  drop the pct % darkest voxels of the session's mean EPI (vein proxy), computed
+#                                 within the target's region (low_intensity_scope: region | brain); before top-k.
+#                                 low_intensity_reference: global (raw intensity) | local (relative to an
+#                                 8 mm-FWHM local mean, low_intensity_fwhm_mm; removes coil/dropout gradients)
+targets:
+  - {name: brain_vox, selection: all_in_mask, mask: brain, aggregation: voxel}
+  # Examples once ROI masks exist:
+  # - {name: V1_mean,    selection: roi, roi: V1, aggregation: average_before}
+  # - {name: V1_after,   selection: roi, roi: V1, aggregation: average_after}
+  # - {name: V1_top500,  selection: roi_topk, roi: V1, metric: fir_cvr2, k: 500, aggregation: average_before}
+
+summary:
+  upsample_dt: 0.1                  # s, for HRF metrics (cubic spline)
+  plots: true
+
+slurm:
+  partition: ""                     # TODO: cluster partition
+  account: ""
+  mail_user: ""
+  extra_lines: []                   # e.g. ["module load freesurfer"]
+  steps:
+    masks:     {time: "00:30:00", mem: 8G,  cpus: 1}
+    confounds: {time: "00:30:00", mem: 16G, cpus: 2}
+    fir:       {time: "00:30:00", mem: 16G, cpus: 2}   # sub-19 local: ~20 s/session, 6.5 GB
+    glmsingle: {time: "01:00:00", mem: 24G, cpus: 2}   # sub-19 local: ~6.5 min/session, 10.8 GB, ~1 core
+    summarize: {time: "00:30:00", mem: 16G, cpus: 1}
+    group:     {time: "00:30:00", mem: 8G,  cpus: 1}

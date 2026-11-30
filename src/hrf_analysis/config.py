@@ -1,0 +1,152 @@
+"""Settings, labels, output paths and subject/session discovery."""
+
+from __future__ import annotations
+
+import copy
+import logging
+import re
+from pathlib import Path
+
+import yaml
+
+log = logging.getLogger(__name__)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_SETTINGS = REPO_ROOT / "settings.yml"
+
+# Output folders, relative to paths.output
+STAGES = {
+    "masks": "masks",
+    "confounds": "confounds",
+    "fir": "fir",
+    "glmsingle": "glmsingle",
+    "summary": "summary",
+    "figures": "figures",
+}
+
+
+def _parse_value(text: str):
+    """Parse a CLI override value with YAML rules (numbers, bools, lists, null)."""
+    return yaml.safe_load(text)
+
+
+def apply_overrides(settings: dict, overrides: list[str] | None) -> dict:
+    """Apply ``a.b.c=value`` overrides to a settings dict (in place) and return it."""
+    for item in overrides or []:
+        if "=" not in item:
+            raise ValueError(f"Override {item!r} must look like key.sub=value")
+        key, value = item.split("=", 1)
+        node = settings
+        parts = key.split(".")
+        for part in parts[:-1]:
+            node = node.setdefault(part, {})
+        node[parts[-1]] = _parse_value(value)
+    return settings
+
+
+def _resolve_paths(paths: dict) -> dict:
+    """Resolve ${key} references between entries of the paths block."""
+    resolved: dict[str, str] = {}
+    pattern = re.compile(r"\$\{(\w+)\}")
+    for _ in range(len(paths) + 1):
+        changed = False
+        for key, value in paths.items():
+            value = str(value)
+            new = pattern.sub(lambda m: str(resolved.get(m.group(1), paths.get(m.group(1), m.group(0)))), value)
+            if resolved.get(key) != new:
+                resolved[key] = new
+                changed = True
+        if not changed:
+            break
+    unresolved = {k: v for k, v in resolved.items() if "${" in v}
+    if unresolved:
+        raise ValueError(f"Unresolved path references: {unresolved}")
+    return {k: Path(v).expanduser() for k, v in resolved.items()}
+
+
+def load_settings(path: str | Path | None = None, overrides: list[str] | None = None) -> dict:
+    """Load settings.yml, apply overrides, resolve paths (``settings['paths']`` become Path objects)."""
+    path = Path(path) if path else DEFAULT_SETTINGS
+    with open(path) as f:
+        settings = yaml.safe_load(f)
+    settings = apply_overrides(copy.deepcopy(settings), overrides)
+    settings["paths"] = _resolve_paths(settings["paths"])
+    settings["_source"] = str(path.resolve())
+    return settings
+
+
+# ---------------------------------------------------------------------------
+# Labels
+# ---------------------------------------------------------------------------
+def sub_label(sub, settings: dict | None = None) -> str:
+    zfill = settings["data"].get("sub_zfill", 2) if settings else 2
+    return f"sub-{str(sub).removeprefix('sub-').zfill(zfill)}"
+
+
+def ses_label(ses) -> str:
+    return f"ses-{str(ses).removeprefix('ses-').zfill(2)}"
+
+
+def out_dir(settings: dict, stage: str, sub=None, ses=None, create: bool = True) -> Path:
+    """``<output>/<stage>/sub-XX[/ses-YY]``."""
+    if stage not in STAGES:
+        raise ValueError(f"Unknown stage {stage!r}; choose from {sorted(STAGES)}")
+    path = settings["paths"]["output"] / STAGES[stage]
+    if sub is not None:
+        path = path / sub_label(sub, settings)
+    if ses is not None:
+        path = path / ses_label(ses)
+    if create:
+        path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def file_prefix(settings: dict, sub, ses=None) -> str:
+    d = settings["data"]
+    parts = [sub_label(sub, settings)]
+    if ses is not None:
+        parts.append(ses_label(ses))
+    parts.append(f"task-{d['task']}")
+    return "_".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Discovery
+# ---------------------------------------------------------------------------
+def design_path(settings: dict, sub, ses) -> Path:
+    s, se = sub_label(sub, settings), ses_label(ses)
+    task = settings["data"]["task"]
+    return settings["paths"]["design_matrices"] / s / se / f"{s}_{se}_task-{task}_dms.npy"
+
+
+def discover_sessions(settings: dict, subs=None, require_bold: bool = True) -> list[tuple[str, str]]:
+    """All (sub-XX, ses-YY) with an HRF design matrix (and, optionally, BOLD runs in aot_prep)."""
+    from . import io  # local import to avoid a cycle
+
+    root = settings["paths"]["design_matrices"]
+    task = settings["data"]["task"]
+    wanted = {sub_label(s, settings) for s in subs} if subs else None
+    pairs = []
+    for f in sorted(root.glob(f"sub-*/ses-*/sub-*_ses-*_task-{task}_dms.npy")):
+        sub, ses = f.parts[-3], f.parts[-2]
+        if wanted and sub not in wanted:
+            continue
+        import numpy as np
+
+        if np.load(f, mmap_mode="r").shape[0] == 0:
+            log.warning("%s %s: design has no runs (%s), skipping", sub, ses, f.name)
+            continue
+        if require_bold and not io.find_bold_runs(settings, sub, ses):
+            log.warning("%s %s: design found but no BOLD runs, skipping", sub, ses)
+            continue
+        pairs.append((sub, ses))
+    return pairs
+
+
+def discover_subjects(settings: dict, subs=None, require_bold: bool = True) -> list[str]:
+    return sorted({sub for sub, _ in discover_sessions(settings, subs, require_bold)})
+
+
+def result_path(settings: dict, stream: str, sub, ses, desc: str, ext: str = "nii.gz", create: bool = True) -> Path:
+    """``<output>/<stream>/sub-XX/ses-YY/sub-XX_ses-YY_task-HRF_desc-<desc>.<ext>`` (stream: fir | glmsingle)."""
+    return out_dir(settings, stream, sub, ses, create=create) / f"{file_prefix(settings, sub, ses)}_desc-{desc}.{ext}"

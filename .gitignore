@@ -1,0 +1,18 @@
+# data: never commit (21 GB locally, participant data) — inputs and outputs live on the cluster
+derivatives/
+
+# environments, caches, build artefacts
+.pixi/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+
+# run artefacts
+logs/
+GLMestimatesingletrial*/
+
+# machine-specific settings (e.g. the laptop test config); settings.yml is the tracked cluster config
+settings_local*.yml
+
+# OS
+.DS_Store

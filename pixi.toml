@@ -1,0 +1,32 @@
+[workspace]
+name = "hrf_analysis"
+channels = ["conda-forge"]
+platforms = ["linux-64", "osx-arm64", "osx-64"]
+
+[dependencies]
+python = "3.12.*"
+numpy = ">=1.26"
+scipy = ">=1.11"
+pandas = ">=2.1,<4"   # nideconv uses DataFrame.set_index(inplace=True), removed in pandas 4
+nibabel = ">=5.2"
+nilearn = ">=0.11"
+nipype = ">=1.8"
+scikit-learn = "*"
+matplotlib = "*"
+seaborn = "*"          # nideconv import
+cython = "*"           # nideconv build
+h5py = "*"
+tqdm = "*"
+pyyaml = "*"
+pytest = "*"
+
+[pypi-dependencies]
+hrf_analysis = { path = ".", editable = true }
+fracridge = "*"
+# Pinned to the commits this pipeline was tested with (2026-11-23).
+nideconv = { git = "https://github.com/VU-Cog-Sci/nideconv.git", rev = "7892ca2e5c8eff24f5aac5cff5256af54db8114d" }
+glmsingle = { git = "https://github.com/cvnlab/GLMsingle.git", rev = "4376f2ae37e6fcd5e3156e405bb54d797748875e" }
+
+[tasks]
+test = "pytest -q"
+hrf = "python -m hrf_analysis"

@@ -1,0 +1,107 @@
+"""Synthetic dataset: one subject, two sessions, two runs each, known HRF, structured WM/CSF noise."""
+
+from __future__ import annotations
+
+import nibabel as nib
+import numpy as np
+import pytest
+from scipy.stats import gamma
+
+from hrf_analysis.config import load_settings
+
+TR, N_DES, N_DUMMY = 1.6, 160, 4
+N_VOL = N_DES - N_DUMMY
+SHAPE = (14, 14, 12)
+AFFINE = np.diag([1.25, 1.25, 1.25, 1.0])
+
+
+def true_hrf(t):
+    t = np.clip(t, 0, None)
+    return gamma.pdf(t, 6) - gamma.pdf(t, 16) / 6.0
+
+
+def stim_response(times, stimdur=1.6, dt=0.01):
+    """Response to a 1.6 s box at t=0, peak-normalised, evaluated at ``times``."""
+    tf = np.arange(0, 40, dt)
+    r = np.convolve((tf < stimdur).astype(float), true_hrf(tf))[: len(tf)] * dt
+    r /= r.max()
+    return np.interp(times, tf, r, left=0.0)
+
+
+def make_labels():
+    """aseg-like labels: brain ellipsoid = cortex (3), with a WM block (2) and a CSF block (4)."""
+    x, y, z = np.indices(SHAPE)
+    c = (np.array(SHAPE) - 1) / 2
+    brain = ((x - c[0]) / 6.5) ** 2 + ((y - c[1]) / 6.5) ** 2 + ((z - c[2]) / 5.5) ** 2 <= 1
+    lab = np.where(brain, 3, 0)
+    lab[4:10, 4:10, 4:8] = 2      # WM
+    lab[6:8, 6:8, 5:7] = 4        # CSF inside WM
+    roi = np.zeros(SHAPE, bool)
+    roi[1:4, 4:10, 3:9] = True    # "V1": cortex slab
+    roi &= lab == 3
+    return lab, roi
+
+
+def make_run(rng, design_col, lab, roi, amp=2.0, noise_amp=1.5):
+    t = np.arange(N_DES) * TR
+    # neural events -> BOLD response sampled at TR (onsets on the TR grid)
+    resp = np.zeros(N_DES)
+    for i in np.flatnonzero(design_col):
+        resp += stim_response(t - t[i])
+    # structured noise: 3 smooth sources present in WM/CSF and leaking into cortex
+    src = np.stack([np.convolve(rng.standard_normal(N_DES), np.ones(6) / 6, "same") for _ in range(3)], 1)
+    src = (src - src.mean(0)) / src.std(0)
+    drift = np.linspace(-1, 1, N_DES)[:, None] * 0.5
+    V = np.prod(SHAPE)
+    # shared loading (survives ROI averaging, like physiological noise) + voxel-specific loading
+    mix = (np.array([[1.0], [-0.7], [0.5]]) + 0.5 * rng.standard_normal((3, V))) * noise_amp
+    data = 1000 + (src @ mix) + drift * rng.standard_normal(V) + rng.standard_normal((N_DES, V)) * 0.8
+    task_vox = (lab.reshape(-1) == 3)
+    gain = np.where(roi.reshape(-1), amp, 0.3 * amp) * task_vox
+    data += resp[:, None] * gain[None] * 10  # 10 = 1% of 1000 per unit -> amp in % signal change
+    data[:, lab.reshape(-1) == 0] = rng.standard_normal((N_DES, int((lab == 0).sum()))) * 5 + 50
+    data = data[N_DUMMY:]  # aot_prep removed the dummies
+    return data.T.reshape(SHAPE + (N_VOL,)).astype(np.float32)
+
+
+@pytest.fixture(scope="session")
+def dataset(tmp_path_factory):
+    root = tmp_path_factory.mktemp("derivatives")
+    rng = np.random.default_rng(0)
+    lab, roi = make_labels()
+    sub = "sub-01"
+    fs = root / "freesurfer" / sub / "mri"
+    fs.mkdir(parents=True)
+    nib.MGHImage(lab.astype(np.int32), AFFINE).to_filename(fs / "aseg.mgz")
+    rdir = root / "rois" / sub
+    rdir.mkdir(parents=True)
+    nib.Nifti1Image(roi.astype(np.uint8), AFFINE).to_filename(rdir / f"{sub}_space-T1w_res-1p25mm_roi-V1_mask.nii.gz")
+    for ses in ("ses-01", "ses-02"):
+        func = root / "aot_prep" / sub / ses / "func"
+        func.mkdir(parents=True)
+        dms = np.zeros((2, N_DES, 1))
+        for r in range(2):
+            # like the real HRF designs: 10 events/run, first at TR 15, ISI 11-15 TRs (17.6-24 s)
+            onsets = list(15 + np.concatenate([[0], np.cumsum(rng.integers(11, 16, 9))]))
+            dms[r, onsets, 0] = 1
+            img = make_run(rng, dms[r, :, 0], lab, roi)
+            name = f"{sub}_{ses}_task-HRF_rec-nordicstc_run-{r + 1:02d}_part-mag_bold_space-T1w_res-1p25mm_transform-affine.nii.gz"
+            nib.Nifti1Image(img, AFFINE).to_filename(func / name)
+        dd = root / "design_matrices" / sub / ses
+        dd.mkdir(parents=True)
+        np.save(dd / f"{sub}_{ses}_task-HRF_dms.npy", dms)
+    return root, lab, roi
+
+
+@pytest.fixture
+def settings(dataset, tmp_path):
+    root, _, _ = dataset
+    s = load_settings(overrides=[f"paths.derivatives={root}", f"paths.output={tmp_path / 'out'}",
+                                 "masks.erode=1", "masks.brain_dilate=0", "confounds.n_acompcor=3",
+                                 "summary.plots=false", "fir.voxel_chunk=500"])
+    s["targets"] = [
+        {"name": "brain_vox", "selection": "all_in_mask", "mask": "brain", "aggregation": "voxel"},
+        {"name": "V1_before", "selection": "roi", "roi": "V1", "aggregation": "average_before"},
+        {"name": "V1_after", "selection": "roi", "roi": "V1", "aggregation": "average_after"},
+    ]
+    return s

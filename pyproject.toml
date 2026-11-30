@@ -1,0 +1,19 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hrf_analysis"
+version = "0.1.0"
+description = "HRF calibration: FIR deconvolution (nideconv) and GLMsingle, per session"
+requires-python = ">=3.11"
+dependencies = []  # managed by pixi (pixi.toml)
+
+[project.scripts]
+hrf-analysis = "hrf_analysis.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/hrf_analysis"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
