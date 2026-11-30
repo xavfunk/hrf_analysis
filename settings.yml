@@ -90,7 +90,7 @@ summary:
   plots: true
 
 slurm:
-  partition: ""                     # TODO: cluster partition
+  partition: "short"                     # TODO: cluster partition
   account: ""
   mail_user: ""
   extra_lines: []                   # e.g. ["module load freesurfer"]
