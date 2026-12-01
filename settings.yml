@@ -42,7 +42,7 @@ masks:
   # ROI masks (voxel space, same grid as BOLD or resampled with nearest neighbour).
   # {sub} = sub-XX, {roi} = ROI name. Missing ROIs are skipped with a warning.
   #roi_pattern: "{sub}/{sub}_space-T1w_res-1p25mm_roi-{roi}_mask.nii.gz" # eventually for actual rois
-  roi_pattern: "{sub}/{sub}/fiducial/res-1p25mm/{sub}_{roi}_T2BM_crop_resampled.nii.gz" # fiducial, for now
+  roi_pattern: "{sub}/fiducial/res-1p25mm/{sub}_{roi}_T2BM_crop_resampled.nii.gz" # fiducial, for now
 
 
 confounds:
