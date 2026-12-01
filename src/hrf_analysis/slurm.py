@@ -60,6 +60,12 @@ def write_job(settings, step, args, extra: str = "", label: str | None = None) -
         sbatch_extra += [f"#SBATCH --mail-user={sl['mail_user']}", "#SBATCH --mail-type=FAIL"]
 
     cli_args = [f"--set {shlex.quote(o)}" for o in args.overrides]
+    if getattr(args, "overwrite", False):
+        cli_args.append("--overwrite")
+    if getattr(args, "skip_voxel", False):
+        if step != "fir":
+            raise SystemExit("--skip-voxel only applies to the fir step")
+        cli_args.append("--skip-voxel")
     for e in (args.extra, extra):
         if e:
             cli_args.append(e)

@@ -99,6 +99,10 @@ def settings(dataset, tmp_path):
     s = load_settings(overrides=[f"paths.derivatives={root}", f"paths.output={tmp_path / 'out'}",
                                  "masks.erode=1", "masks.brain_dilate=0", "confounds.n_acompcor=3",
                                  "summary.plots=false", "fir.voxel_chunk=500"])
+    # pin everything the synthetic data depends on, so tests do not follow project settings.yml edits
+    s["paths"]["rois"] = root / "rois"
+    s["masks"]["roi_pattern"] = "{sub}/{sub}_space-T1w_res-1p25mm_roi-{roi}_mask.nii.gz"
+    s["group"] = {**(s.get("group") or {}), "conditions_file": None}
     s["targets"] = [
         {"name": "brain_vox", "selection": "all_in_mask", "mask": "brain", "aggregation": "voxel"},
         {"name": "V1_before", "selection": "roi", "roi": "V1", "aggregation": "average_before"},

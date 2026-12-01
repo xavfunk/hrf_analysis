@@ -49,7 +49,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("what", choices=STEPS + ("pipeline",))
     s.add_argument("--dry-run", action="store_true", help="write the job scripts but do not sbatch")
     s.add_argument("--after", help="SLURM job id this submission depends on (afterok)")
-    s.add_argument("--extra", default="", help="extra CLI args passed to every task, e.g. '--overwrite'")
+    s.add_argument("--overwrite", action="store_true", help="pass --overwrite to every task")
+    s.add_argument("--skip-voxel", action="store_true", help="pass --skip-voxel to every fir task (region fits only)")
+    s.add_argument("--extra", default="", help="other CLI args for every task; write as --extra='--flag value'")
     return p
 
 
