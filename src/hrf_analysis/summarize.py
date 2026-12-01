@@ -74,6 +74,10 @@ def _sem(Y: np.ndarray) -> np.ndarray:
     return Y.std(1, ddof=1) / np.sqrt(Y.shape[1]) if Y.shape[1] > 1 else np.full(Y.shape[0], np.nan)
 
 
+TC_COLUMNS = ["stream", "sub", "ses", "target", "aggregation", "condition", "fold", "time", "value", "sem"]
+MT_COLUMNS = ["stream", "sub", "ses", "target", "aggregation", "n_voxels", "r2", "cvr2", "condition", *METRICS]
+
+
 class _Collector:
     def __init__(self, sub):
         self.sub, self.tc, self.metrics = sub, [], []
@@ -239,7 +243,13 @@ def summarize_subject(settings: dict, sub) -> tuple[pd.DataFrame, pd.DataFrame]:
             epochs.append(pd.read_csv(ep, sep="\t").assign(ses=ses))
 
     d = out_dir(settings, "summary", sub)
-    tc, mt = pd.DataFrame(col.tc), pd.DataFrame(col.metrics)
+    # fixed columns so the tables are readable (with a header) even when empty
+    tc = pd.DataFrame(col.tc, columns=TC_COLUMNS)
+    mt = pd.DataFrame(col.metrics)
+    mt = mt.reindex(columns=MT_COLUMNS + [c for c in mt.columns if c not in MT_COLUMNS])
+    if tc.empty:
+        log.warning("%s: no region-target time courses. Are any targets with aggregation average_before/"
+                    "average_after defined in settings.yml, and do their ROIs/metrics resolve?", sub)
     tc.to_csv(d / f"{file_prefix(settings, sub)}_desc-timecourses.tsv", sep="\t", index=False)
     mt.to_csv(d / f"{file_prefix(settings, sub)}_desc-metrics.tsv", sep="\t", index=False)
     log.info("%s: %d timecourse rows, %d metric rows", sub, len(tc), len(mt))

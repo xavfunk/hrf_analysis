@@ -256,3 +256,17 @@ def test_conditions_loading_and_stats(settings, tmp_path):
     st = condition_stats(mt, cfg).set_index(["metric", "dose"])
     assert st.loc[("peak", "5 mg"), "diff_vs_ref"] == pytest.approx(1.0)
     assert st.loc[("peak", "10 mg"), "n_pairs"] == 3
+
+
+def test_group_without_region_targets(prepped):
+    """Only a voxel target: summary tables keep their header, group step warns instead of crashing."""
+    from hrf_analysis.group import run_group
+
+    s = copy.deepcopy(prepped)
+    s["targets"] = [t for t in s["targets"] if t["aggregation"] == "voxel"]
+    fir.run_fir(s, "01", "01")
+    tc, _ = summarize.summarize_subject(s, "01")
+    assert tc.empty
+    f = s["paths"]["output"] / "summary" / "sub-01" / "sub-01_task-HRF_desc-timecourses.tsv"
+    assert pd.read_csv(f, sep="\t").columns.tolist()[:3] == ["stream", "sub", "ses"]
+    run_group(s)   # must not raise

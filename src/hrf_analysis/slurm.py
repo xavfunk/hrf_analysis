@@ -80,7 +80,11 @@ def sbatch(job: Path, after: str | None, dry_run: bool) -> str | None:
     if dry_run:
         print("DRY RUN:", " ".join(cmd))
         return "DRYRUN"
-    out = subprocess.run(cmd, check=True, capture_output=True, text=True).stdout.strip()
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise SystemExit(f"sbatch refused {job.name} (exit {res.returncode}):\n{res.stderr.strip() or res.stdout.strip()}\n"
+                         f"job script: {job}\ncheck slurm.partition / slurm.account / the resource requests in settings.yml")
+    out = res.stdout.strip()
     job_id = out.split(";")[0]
     print(f"submitted {job.name} as {job_id}" + (f" (after {after})" if after else ""))
     return job_id

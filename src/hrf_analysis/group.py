@@ -49,13 +49,22 @@ def collect(settings: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
     for d in sorted(root.glob("sub-*")):
         tc = d / f"{d.name}_task-{task}_desc-timecourses.tsv"
         mt = d / f"{d.name}_task-{task}_desc-metrics.tsv"
-        if tc.exists() and mt.exists():
-            tcs.append(pd.read_csv(tc, sep="\t"))
-            mts.append(pd.read_csv(mt, sep="\t"))
-        else:
+        if not (tc.exists() and mt.exists()):
             log.warning("%s: no summary tables (run summarize first)", d.name)
+            continue
+        try:
+            t, m = pd.read_csv(tc, sep="\t"), pd.read_csv(mt, sep="\t")
+        except pd.errors.EmptyDataError:
+            log.warning("%s: empty summary table (written by an older version or without region targets), "
+                        "skipped; rerun summarize for this subject", d.name)
+            continue
+        if t.empty:
+            log.warning("%s: no region-target time courses (no average_before/average_after targets resolved)",
+                        d.name)
+        tcs.append(t)
+        mts.append(m)
     if not mts:
-        raise FileNotFoundError(f"no subject summaries in {root}")
+        raise FileNotFoundError(f"no usable subject summaries in {root}")
     tc, mt = pd.concat(tcs, ignore_index=True), pd.concat(mts, ignore_index=True)
     for df in (tc, mt):
         if "condition" in df:
@@ -365,6 +374,10 @@ def run_group(settings: dict) -> None:
     fig_dir = out_dir(settings, "figures") / "group"
     fig_dir.mkdir(parents=True, exist_ok=True)
     targets = sorted(mt.loc[mt.aggregation != "voxel", "target"].unique())
+    if not targets:
+        log.warning("no region targets in any subject summary: group figures need targets with aggregation "
+                    "average_before or average_after in settings.yml (only voxel-level tables were written)")
+        return
     for t in targets:
         title = f"group (n={n_sub}) {t}"
         pre = fig_dir / f"group_task-{task}_target-{t}"
