@@ -10,7 +10,8 @@ paths:
   aot_prep: ${derivatives}/aot_prep
   design_matrices: ${derivatives}/design_matrices
   freesurfer: ${derivatives}/freesurfer                                           # contains sub-XX/mri/aseg.mgz
-  rois: ${derivatives}/rois                                                       # ROI masks (provided later)
+  #rois: ${derivatives}/rois                                                       # ROI masks (provided later)
+  rois: ${derivatives}/anat-7T                                                       # fiducial masks as ROI
   output: ${derivatives}/hrf_analysis
   logs: ${output}/logs
 
@@ -40,7 +41,9 @@ masks:
   brain_dilate: 1                   # dilation iterations of the brain mask in BOLD space
   # ROI masks (voxel space, same grid as BOLD or resampled with nearest neighbour).
   # {sub} = sub-XX, {roi} = ROI name. Missing ROIs are skipped with a warning.
-  roi_pattern: "{sub}/{sub}_space-T1w_res-1p25mm_roi-{roi}_mask.nii.gz"
+  #roi_pattern: "{sub}/{sub}_space-T1w_res-1p25mm_roi-{roi}_mask.nii.gz" # eventually for actual rois
+  roi_pattern: "{sub}/{sub}/fiducial/res-1p25mm/{sub}_{roi}_T2BM_crop_resampled.nii.gz" # fiducial, for now
+
 
 confounds:
   n_acompcor: 9
@@ -78,12 +81,28 @@ glmsingle:
 #                                 within the target's region (low_intensity_scope: region | brain); before top-k.
 #                                 low_intensity_reference: global (raw intensity) | local (relative to an
 #                                 8 mm-FWHM local mean, low_intensity_fwhm_mm; removes coil/dropout gradients)
-targets:
-  - {name: brain_vox, selection: all_in_mask, mask: brain, aggregation: voxel}
+#targets:
+#  - {name: brain_vox, selection: all_in_mask, mask: brain, aggregation: voxel}
   # Examples once ROI masks exist:
   # - {name: V1_mean,    selection: roi, roi: V1, aggregation: average_before}
   # - {name: V1_after,   selection: roi, roi: V1, aggregation: average_after}
   # - {name: V1_top500,  selection: roi_topk, roi: V1, metric: fir_cvr2, k: 500, aggregation: average_before}
+
+targets:
+  - {name: brain_vox, selection: all_in_mask, mask: brain, aggregation: voxel}
+  - {name: cortex_vox,    selection: roi, roi: FScortexGM, aggregation: voxel}
+  - {name: cortex_after,  selection: roi, roi: FScortexGM, aggregation: average_after}
+  # top-500 cortical voxels by FIR cvR2 of the *other* sessions (no double dipping)
+  - {name: top500_before, selection: roi_topk, roi: FScortexGM, metric: fir_cvr2, k: 500, aggregation: average_before}
+  - {name: top500_after,  selection: roi_topk, roi: FScortexGM, metric: fir_cvr2, k: 500, aggregation: average_after}
+  # same, after dropping the 20 % darkest cortical voxels of the session's mean EPI (vein proxy)
+ # - {name: top500nv_before, selection: roi_topk, roi: FScortexGM, metric: fir_cvr2, k: 500, exclude_low_intensity: 20, aggregation: average_before}
+ # - {name: top500nv_after,  selection: roi_topk, roi: FScortexGM, metric: fir_cvr2, k: 500, exclude_low_intensity: 20, aggregation: average_after}
+ # - {name: cortexnv_after,  selection: roi, roi: FScortexGM, exclude_low_intensity: 20, aggregation: average_after}
+  # local version: darkest 20 % relative to the local (8 mm FWHM) mean intensity
+  - {name: top500lv_before, selection: roi_topk, roi: FScortexGM, metric: fir_cvr2, k: 500, exclude_low_intensity: 20, low_intensity_reference: local, aggregation: average_before}
+  - {name: top500lv_after,  selection: roi_topk, roi: FScortexGM, metric: fir_cvr2, k: 500, exclude_low_intensity: 20, low_intensity_reference: local, aggregation: average_after}
+  - {name: cortexlv_after,  selection: roi, roi: FScortexGM, exclude_low_intensity: 20, low_intensity_reference: local, aggregation: average_after}
 
 group:
   # Session -> condition assignment (wide CSV: subjects x sessions), relative to the repo root; null to disable
