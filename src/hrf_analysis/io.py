@@ -33,8 +33,22 @@ def run_number(path: str | Path) -> int:
     return int(m.group(1))
 
 
+def member_tasks(settings: dict) -> list[str] | None:
+    """Member tasks if ``data.task`` is the joint pseudo-task, else None."""
+    joint = settings.get("joint") or {}
+    if settings["data"]["task"] == joint.get("name", "HRFCTS") and settings["data"]["task"] not in (
+            settings.get("tasks") or {}):
+        return list(joint.get("tasks", []))
+    return None
+
+
 def find_bold_runs(settings: dict, sub, ses, apply_exclude: bool = True) -> list[Path]:
     """Sorted BOLD runs for one session (exclusions from ``data.exclude`` removed)."""
+    members = member_tasks(settings)
+    if members:
+        from .config import select_task
+
+        return [p for t in members for p in find_bold_runs(select_task(settings, t), sub, ses, apply_exclude)]
     s, se = sub_label(sub, settings), ses_label(ses)
     func = settings["paths"]["aot_prep"] / s / se / "func"
     runs = sorted(func.glob(bold_glob(settings, sub, ses)), key=run_number)
@@ -105,13 +119,42 @@ class Session:
         return len(self.bold_paths)
 
 
+def load_joint_session(settings: dict, sub, ses) -> Session:
+    """Runs of all member tasks of the joint pseudo-task, designs mapped onto the joint condition columns."""
+    from .config import condition_names, select_task
+
+    names = condition_names(settings)
+    paths, designs, n_vols, ref = [], [], [], None
+    for t in member_tasks(settings):
+        st = select_task(settings, t)
+        s = load_session(st, sub, ses)
+        cn = condition_names(st)
+        for p, dm, n in zip(s.bold_paths, s.designs, s.n_vols):
+            J = np.zeros((dm.shape[0], len(names)))
+            for k, c in enumerate(cn):
+                if c in names:
+                    J[:, names.index(c)] = dm[:, k]
+            paths.append(p), designs.append(J), n_vols.append(n)
+        if ref is None:
+            ref = s
+        elif s.shape != ref.shape or not np.allclose(s.affine, ref.affine, atol=1e-3):
+            raise ValueError(f"{sub} {ses}: task {t} is not on the grid of {member_tasks(settings)[0]}")
+    return Session(ref.sub, ref.ses, paths, designs, n_vols, ref.affine, ref.shape, ref.ref_img)
+
+
 def load_session(settings: dict, sub, ses) -> Session:
     """Find runs + designs for one session and check that they line up (no voxel data loaded)."""
+    if member_tasks(settings):
+        return load_joint_session(settings, sub, ses)
     sub, ses = sub_label(sub, settings), ses_label(ses)
     paths = find_bold_runs(settings, sub, ses, apply_exclude=False)
     if not paths:
         raise FileNotFoundError(f"No BOLD runs for {sub} {ses}: {bold_glob(settings, sub, ses)}")
     dms = load_design(settings, sub, ses)
+    n_cond = len(settings["data"].get("conditions") or {})
+    if n_cond and dms.shape[-1] != n_cond:
+        raise ValueError(f"{sub} {ses}: design has {dms.shape[-1]} condition columns, but task "
+                         f"{settings['data']['task']} defines {n_cond} conditions in settings")
     empty = [i for i, dm in enumerate(dms) if not dm.any()]
     if empty:
         log.warning("%s %s: design run(s) %s contain no events", sub, ses, [i + 1 for i in empty])

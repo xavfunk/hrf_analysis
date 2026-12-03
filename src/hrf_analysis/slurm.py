@@ -3,7 +3,10 @@
 ``submit pipeline`` chains (``--dependency=afterok``):
 
     masks -> confounds -> fir (voxelwise, all sessions) -> fir --skip-voxel (region targets) ┐
-                                                        -> glmsingle ───────────────────────┴-> summarize -> group
+                                                        -> glmsingle ───────────────────────┤-> summarize -> group
+    for the two-stage target task (CTS) additionally:   -> glmsingle on HRF+CTS (joint) ─────┤
+                                                        -> twostage ─────────────────────────┘
+    The CTS chain needs the HRF task's FIR and GLMsingle outputs (HRF pipeline first, or --after <HRF job id>).
 
 GLMsingle and the FIR region fits wait for *all* voxelwise FIR fits because fit-based targets (e.g. top-k by FIR
 cvR2 of the other sessions) need them: GLMsingle receives those targets as ROI-average pseudo-voxels.
@@ -36,7 +39,12 @@ def _tasks(settings, step, args) -> list[str]:
     return [f"{s} {se}" for s, se in pairs]
 
 
-def write_job(settings, step, args, extra: str = "", label: str | None = None) -> tuple[Path, int]:
+def write_job(settings, step, args, extra: str = "", label: str | None = None, task: str | None = None
+              ) -> tuple[Path, int]:
+    if task and task != settings["data"]["task"]:
+        from .config import load_settings
+
+        settings = load_settings(settings["_source"], args.overrides, task=task)
     tasks = _tasks(settings, step, args)
     if not tasks:
         raise SystemExit(f"no tasks for {step}")
@@ -44,11 +52,11 @@ def write_job(settings, step, args, extra: str = "", label: str | None = None) -
     res = sl["steps"][step]
     stamp = time.strftime("%Y%m%d-%H%M%S")
     label = label or step
-    logdir = settings["paths"]["logs"] / label
+    logdir = settings["paths"]["logs"] / f"{label}_task-{settings['data']['task']}"
     jobdir = settings["paths"]["logs"] / "jobs"
     for d in (logdir, jobdir):
         d.mkdir(parents=True, exist_ok=True)
-    taskfile = jobdir / f"{label}_{stamp}.tasks"
+    taskfile = jobdir / f"{label}_task-{settings['data']['task']}_{stamp}.tasks"
     taskfile.write_text("\n".join(tasks) + "\n")
 
     sbatch_extra = []
@@ -59,7 +67,7 @@ def write_job(settings, step, args, extra: str = "", label: str | None = None) -
     if sl.get("mail_user"):
         sbatch_extra += [f"#SBATCH --mail-user={sl['mail_user']}", "#SBATCH --mail-type=FAIL"]
 
-    cli_args = [f"--set {shlex.quote(o)}" for o in args.overrides]
+    cli_args = [f"--task {settings['data']['task']}"] + [f"--set {shlex.quote(o)}" for o in args.overrides]
     if getattr(args, "overwrite", False):
         cli_args.append("--overwrite")
     if getattr(args, "skip_voxel", False):
@@ -70,10 +78,10 @@ def write_job(settings, step, args, extra: str = "", label: str | None = None) -
         if e:
             cli_args.append(e)
     script = TEMPLATE.read_text().format(
-        step=step, time=res["time"], mem=res["mem"], cpus=res["cpus"], last=len(tasks) - 1, logdir=logdir,
+        step=step, jobname=f"{label}-{settings['data']['task']}", time=res["time"], mem=res["mem"], cpus=res["cpus"], last=len(tasks) - 1, logdir=logdir,
         sbatch_extra="\n".join(sbatch_extra), extra_lines="\n".join(sl.get("extra_lines") or []),
         taskfile=taskfile, repo=REPO_ROOT, settings=settings["_source"], args=" ".join(cli_args))
-    job = jobdir / f"{label}_{stamp}.sh"
+    job = jobdir / f"{label}_task-{settings['data']['task']}_{stamp}.sh"
     job.write_text(script)
     return job, len(tasks)
 
@@ -103,17 +111,25 @@ def submit(settings: dict, args) -> None:
         sbatch(job, args.after, args.dry_run)
         return
     ids = {}
-    chain = (  # (label, step, extra CLI args, dependencies)
-        ("masks", "masks", "", [args.after] if args.after else []),
-        ("confounds", "confounds", "", ["masks"]),
-        ("fir", "fir", "", ["confounds"]),
-        ("fir-regions", "fir", "--skip-voxel", ["fir"]),
-        ("glmsingle", "glmsingle", "", ["fir"]),
-        ("summarize", "summarize", "", ["fir-regions", "glmsingle"]),
-        ("group", "group", "", ["summarize"]),
-    )
-    for label, step, extra, deps in chain:
-        job, n = write_job(settings, step, args, extra=extra, label=label)
+    task = settings["data"]["task"]
+    chain = [  # (label, step, extra CLI args, dependencies, task override)
+        ("masks", "masks", "", [args.after] if args.after else [], None),
+        ("confounds", "confounds", "", ["masks"], None),
+        ("fir", "fir", "", ["confounds"], None),
+        ("fir-regions", "fir", "--skip-voxel", ["fir"], None),
+        ("glmsingle", "glmsingle", "", ["fir"], None),
+    ]
+    before_summary = ["fir-regions", "glmsingle"]
+    joint = settings.get("joint") or {}
+    if task in joint.get("tasks", []) and task == (settings.get("twostage") or {}).get("target_task"):
+        # target task (CTS): also the joint GLMsingle fit and the two-stage fit. Both need the HRF task's outputs
+        # (run the HRF pipeline first, or pass --after <HRF job id>)
+        chain += [("glmsingle-joint", "glmsingle", "", ["fir"], joint.get("name", "HRFCTS")),
+                  ("twostage", "twostage", "", ["fir"], None)]
+        before_summary += ["glmsingle-joint", "twostage"]
+    chain += [("summarize", "summarize", "", before_summary, None), ("group", "group", "", ["summarize"], None)]
+    for label, step, extra, deps, task_override in chain:
+        job, n = write_job(settings, step, args, extra=extra, label=label, task=task_override)
         after = ":".join(ids.get(d, d) for d in deps if d) or None
         if args.dry_run and after:
             after = after.replace("DRYRUN", "<id>")

@@ -21,7 +21,7 @@ def plot_masks(bold_path, mask_paths: dict, out) -> None:
     plt.close(fig)
 
 
-def plot_target_curves(df, epochs, out, title="") -> None:
+def plot_target_curves(df, epochs, out, title="", focus=None) -> None:
     """One panel per aggregation; sessions in colour; FIR solid (LORO folds thin), GLMsingle dashed,
     epoch average dotted (average_before only)."""
     aggs = [a for a in ("average_before", "average_after") if a in set(df.aggregation)]
@@ -31,7 +31,8 @@ def plot_target_curves(df, epochs, out, title="") -> None:
     colors = dict(zip(sessions, plt.cm.viridis(np.linspace(0, 0.85, len(sessions)))))
     fig, axes = plt.subplots(1, len(aggs), figsize=(5.5 * len(aggs), 4), sharey=True, squeeze=False)
     for ax, agg in zip(axes[0], aggs):
-        d = df[(df.aggregation == agg) & (df.condition == 0)]
+        focus = focus if focus is not None else df.condition.iloc[0]
+        d = df[(df.aggregation == agg) & (df.condition == focus)]
         for ses in sessions:
             c = colors[ses]
             fir = d[(d.stream == "fir") & (d.ses == ses)]
@@ -47,6 +48,8 @@ def plot_target_curves(df, epochs, out, title="") -> None:
                 ax.plot(g.time, g.value, "--", color=c, label=f"{ses} GLMsingle")
             if agg == "average_before" and epochs is not None:
                 e = epochs[epochs.ses == ses]
+                if "condition" in e:
+                    e = e[e.condition == focus]
                 if len(e):
                     ax.plot(e.time, e["mean"], ":", color=c, label=f"{ses} epoch avg")
         fir_t = d[d.stream == "fir"].time

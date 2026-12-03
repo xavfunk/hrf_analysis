@@ -15,13 +15,14 @@ from .config import discover_sessions, discover_subjects, load_settings, ses_lab
 
 log = logging.getLogger("hrf_analysis")
 
-PER_SUBJECT = ("masks", "summarize")
-PER_SESSION = ("confounds", "fir", "glmsingle")
+PER_SUBJECT = ("masks", "summarize", "simcheck")
+PER_SESSION = ("confounds", "fir", "glmsingle", "twostage")
 STEPS = PER_SUBJECT + PER_SESSION + ("group",)
 
 
 def _common(p: argparse.ArgumentParser):
     p.add_argument("--settings", help="settings YAML (default: repo settings.yml)")
+    p.add_argument("--task", help="task (default: data.task in settings), e.g. HRF, CTS")
     p.add_argument("--set", dest="overrides", action="append", default=[], metavar="KEY=VAL",
                    help="override a setting, e.g. --set confounds.orthogonalize=fir_design (repeatable)")
     p.add_argument("--sub", nargs="*", help="subject(s), e.g. 19 or sub-19")
@@ -71,6 +72,10 @@ def run_step(settings: dict, step: str, args) -> None:
             log.info("=== %s %s ===", step, sub)
             if step == "masks":
                 masks.make_masks(settings, sub, overwrite=args.overwrite)
+            elif step == "simcheck":
+                from .simcheck import run_simcheck
+
+                run_simcheck(settings, sub)
             else:
                 summarize.summarize_subject(settings, sub)
         return
@@ -90,6 +95,10 @@ def run_step(settings: dict, step: str, args) -> None:
                         skip_voxel=args.skip_voxel)
         elif step == "glmsingle":
             glmsingle_run.run_glmsingle(settings, sub, ses, overwrite=args.overwrite, target_names=args.targets)
+        elif step == "twostage":
+            from .twostage import run_twostage
+
+            run_twostage(settings, sub, ses, overwrite=args.overwrite)
 
 
 def main(argv=None) -> int:
@@ -98,7 +107,7 @@ def main(argv=None) -> int:
                         format="%(asctime)s %(name)s %(levelname)s: %(message)s", datefmt="%H:%M:%S")
     for noisy in ("nipype", "matplotlib", "nibabel", "fontTools"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
-    settings = load_settings(args.settings, args.overrides)
+    settings = load_settings(args.settings, args.overrides, task=args.task)
 
     if args.step == "list":
         pairs = discover_sessions(settings, args.sub)

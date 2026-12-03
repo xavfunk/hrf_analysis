@@ -60,3 +60,41 @@ Configured in `settings.yml → targets`. Selections: `all_in_mask`, `roi`, `roi
 - GLMsingle's library HRFs are sampled at the TR (peaks at 3.2/4.8/6.4 s), so its time-to-peak is coarse. Compare shapes with FIR in `summarize` (the library curves are evaluated at 0.1 s there).
 
 `legacy/` holds the earlier one-off scripts for reference.
+
+## Tasks: HRF and CTS
+`--task` selects the task (default `data.task`). Each task's conditions and pulse timing, stimulus duration and
+targets live under `tasks.<task>` in `settings.yml`. Outputs share folders but carry `task-<task>` in their names.
+
+| stream | HRF | CTS |
+|---|---|---|
+| `fir` | 1 condition | 8 conditions incl. `dur_0` (null trials) |
+| `glmsingle` | stimdur 1.6 s | stimdur 0.267 s, `dur_0` dropped; per-condition mean betas (`desc-condbetas`) |
+| `glmsingle_joint` | — | GLMsingle on HRF + CTS runs together (`--task HRFCTS`, `joint.stimdur`, a compromise) |
+| `twostage_glmsingle` / `twostage_fir` | — | per-voxel impulse HRF from the HRF task (GLMsingle library index / double gamma fitted to the FIR), then a fixed-HRF GLM of CTS with each condition's real pulses (incl. the double pulse of `isi_64`); gain per condition in % signal change per second of stimulation |
+
+- **CTS voxel selection** (`hrf500_*` targets): top-500 cortical voxels by the HRF task's FIR cvR² *from the same
+  session*, which is independent of the CTS data (`metric_task: HRF, metric_source: same_session`).
+- **Order:** the CTS chain needs the HRF task's FIR and GLMsingle outputs, so run `pixi run hrf submit pipeline`
+  (HRF) first, then `pixi run hrf submit pipeline --task CTS` (or `--after <HRF job id>`).
+- **Figures for multi-condition tasks:** per subject and group, `*_conditions.png` (curves per condition and
+  AUC/peak against condition, all streams) and `*_conditions_by-dose.png`; the single-condition figures show
+  `group.focus_condition` (`dur_64` for CTS).
+- **Precision of two-stage gains:** a pulse of duration *d* gives a regressor of area *d*, so the gain (response per
+  second of stimulation) of the shortest pulses (17-33 ms) has the largest relative uncertainty. In simulations,
+  gains came out within ~8 % of the truth for 67-800 ms pulses and within ~20 % for 17-33 ms. Pulses are put on the
+  `twostage.dt` grid with fractional bin coverage, so their regressor area is exact even when shorter than dt.
+
+## CTS robustness tools
+- **Outcome measure** for duration curves and power-law fits: `group.duration_metric` (`peak` default, `auc`,
+  `early` = mean over `summary.early_window_s`, the rising phase). All of `group.duration_metrics` are fitted
+  (`group/…_desc-powerlaw.tsv`, column `measure`); the dose summary has a panel with the exponent per measure.
+- **Fixed voxel set:** targets `hrf500fix_*` / `hrf500lvfix_*` pick the same voxels in every session
+  (`metric_source: all_sessions`, `low_intensity_source: all_sessions`). Swap to anatomical ROIs once they exist.
+- **HRF-task metrics in the CTS voxels:** stream `hrftask_fir` in the CTS summaries; the group figure
+  `*_hrf_correlation.png` (table `desc-hrfchange.tsv`) relates each subject's change in exponent (dose − placebo)
+  to the change in HRF time to peak / FWHM / undershoot / peak in the same voxels.
+- **Simulation check:** `pixi run hrf simcheck --task CTS --sub 19` simulates identical neural compression in
+  every session (`simcheck.n_true`), convolved with each session's own measured HRF or one common HRF, with the
+  session's real residual noise (phase-randomised), and re-estimates n with FIR and both two-stage variants
+  (`summary/sub-XX/…_desc-simcheck*.tsv`, `figures/sub-XX/…_simcheck.png`). Linear hemodynamics only: it bounds
+  HRF-shape + noise effects, not non-linear vascular effects.

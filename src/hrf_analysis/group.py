@@ -24,15 +24,31 @@ import logging
 import numpy as np
 import pandas as pd
 
-from .config import REPO_ROOT, out_dir
+from .config import REPO_ROOT, condition_names, out_dir
 
 log = logging.getLogger(__name__)
 
-METRICS = ("peak", "time_to_peak", "fwhm", "undershoot")
+METRICS = ("peak", "time_to_peak", "fwhm", "undershoot", "auc", "early")
 METRIC_LABELS = {"peak": "peak (% signal change)", "time_to_peak": "time to peak (s)", "fwhm": "FWHM (s)",
-                 "undershoot": "undershoot (% signal change)"}
+                 "undershoot": "undershoot (% signal change)", "auc": "AUC 0-15 s (% x s)",
+                 "early": "early window mean (% signal change)"}
+AMPLITUDE_MEASURES = ("peak", "auc", "early")
+
+
+def duration_measures(settings: dict) -> tuple[str, list[str]]:
+    """Primary outcome measure for duration curves and the list fitted for robustness."""
+    g = settings.get("group") or {}
+    primary = g.get("duration_metric", "peak")
+    allm = list(dict.fromkeys([primary] + list(g.get("duration_metrics") or AMPLITUDE_MEASURES)))
+    bad = [m for m in allm if m not in AMPLITUDE_MEASURES]
+    if bad:
+        raise ValueError(f"group.duration_metric(s) must be among {AMPLITUDE_MEASURES}, got {bad}")
+    return primary, allm
 STREAM_STYLE = {"fir": dict(color="#1f4e9c", ls="-", label="FIR"),
-                "glmsingle": dict(color="#c2410c", ls="--", label="GLMsingle")}
+                "glmsingle": dict(color="#c2410c", ls="--", label="GLMsingle"),
+                "glmsingle_joint": dict(color="#b45309", ls="-.", label="GLMsingle joint"),
+                "twostage_glmsingle": dict(color="#15803d", ls=":", label="2-stage (GLMS HRF)"),
+                "twostage_fir": dict(color="#7e22ce", ls=":", label="2-stage (FIR HRF)")}
 
 
 def group_dir(settings: dict):
@@ -68,7 +84,10 @@ def collect(settings: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
     tc, mt = pd.concat(tcs, ignore_index=True), pd.concat(mts, ignore_index=True)
     for df in (tc, mt):
         if "condition" in df:
-            df["condition"] = df["condition"].fillna(0).astype(int)
+            c = df["condition"].astype(str)
+            # summaries written before conditions were named used index 0 for the single HRF condition
+            names = condition_names(settings)
+            df["condition"] = c.map(lambda v: names[int(float(v))] if v.replace(".", "").isdigit() else v)
     return tc, mt
 
 
@@ -119,16 +138,21 @@ def attach_conditions(df: pd.DataFrame, cond: pd.DataFrame | None, label: str) -
     return out
 
 
+def _with_condition(df: pd.DataFrame) -> pd.DataFrame:
+    return df if "condition" in df else df.assign(condition="stim")
+
+
 def subject_condition_means(mt: pd.DataFrame, label: str) -> pd.DataFrame:
-    """Region-target metrics averaged over sessions of the same condition within a subject."""
+    """Region-target metrics averaged over sessions of the same dose within a subject (per task condition)."""
+    mt = _with_condition(mt)
     d = mt[(mt.aggregation != "voxel") & mt[label].notna()]
-    keys = ["target", "stream", "aggregation", "sub", label]
+    keys = ["target", "stream", "aggregation", "condition", "sub", label]
     dup = d.groupby(keys).ses.nunique()
     dup = dup[dup > 1].reset_index()[["sub", label]].drop_duplicates()
     if len(dup):
         log.info("averaging repeated sessions of the same %s within subject: %s", label,
                  ", ".join(f"{a} ({b})" for a, b in dup.itertuples(index=False)))
-    return d.groupby(keys, as_index=False)[list(METRICS)].mean()
+    return d.groupby(keys, as_index=False)[[m for m in METRICS if m in d]].mean()
 
 
 def condition_stats(mt: pd.DataFrame, cfg: dict) -> pd.DataFrame:
@@ -138,14 +162,14 @@ def condition_stats(mt: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     label, ref = cfg["label"], cfg["reference"]
     sm = subject_condition_means(mt, label)
     rows = []
-    for (target, stream, agg), d in sm.groupby(["target", "stream", "aggregation"]):
-        for m in METRICS:
+    for (target, stream, agg, cond), d in sm.groupby(["target", "stream", "aggregation", "condition"]):
+        for m in (m for m in METRICS if m in d):
             w = d.pivot_table(index="sub", columns=label, values=m)
             for c in cfg["order"]:
                 if c not in w:
                     continue
                 v = w[c].dropna()
-                row = {"target": target, "stream": stream, "aggregation": agg, "metric": m, label: c,
+                row = {"target": target, "stream": stream, "aggregation": agg, "condition": cond, "metric": m, label: c,
                        "n": len(v), "mean": v.mean(), "sem": v.std(ddof=1) / np.sqrt(len(v)) if len(v) > 1 else np.nan}
                 if ref and c != ref and ref in w:
                     pair = w[[c, ref]].dropna()
@@ -186,11 +210,12 @@ def icc1(df: pd.DataFrame, value: str, subject: str = "sub") -> tuple[float, flo
 def reliability(mt: pd.DataFrame, label: str | None = None) -> pd.DataFrame:
     """ICC(1) across sessions; with ``label`` also after removing the group-mean condition effect."""
     rows = []
-    region = mt[mt.aggregation != "voxel"]
-    for (target, stream, agg), d in region.groupby(["target", "stream", "aggregation"]):
-        for m in METRICS:
+    region = _with_condition(mt)
+    region = region[region.aggregation != "voxel"]
+    for (target, stream, agg, cond), d in region.groupby(["target", "stream", "aggregation", "condition"]):
+        for m in (m for m in METRICS if m in d):
             icc, sdb, sdw, n = icc1(d, m)
-            row = {"target": target, "stream": stream, "aggregation": agg, "metric": m,
+            row = {"target": target, "stream": stream, "aggregation": agg, "condition": cond, "metric": m,
                    "group_mean": d.groupby("sub")[m].mean().mean(), "sd_between": sdb, "sd_within": sdw,
                    "icc1": icc, "n_subjects": d["sub"].nunique(), "n_subjects_repeated": n, "n_sessions": len(d)}
             if label and label in d and d[label].notna().any():
@@ -214,10 +239,10 @@ def _plt():
     return plt
 
 
-def plot_group_curves(tc: pd.DataFrame, target: str, out, title="") -> None:
+def plot_group_curves(tc: pd.DataFrame, target: str, out, title="", focus="stim") -> None:
     """Per-subject curves (session mean, thin) and group mean +- SEM across subjects, per aggregation."""
     plt = _plt()
-    d = tc[(tc.target == target) & (tc.fold == "all") & (tc.condition == 0)]
+    d = tc[(tc.target == target) & (tc.fold == "all") & (tc.condition == focus)]
     aggs = [a for a in ("average_before", "average_after") if a in set(d.aggregation)]
     if not aggs:
         return
@@ -250,7 +275,7 @@ def plot_group_curves(tc: pd.DataFrame, target: str, out, title="") -> None:
 
 
 def plot_group_metrics(mt: pd.DataFrame, target: str, out, title="") -> None:
-    """Metric per subject: one dot per session (FIR left, GLMsingle right of each subject), subject mean as bar."""
+    """Metric per subject: one dot per session (one column per stream), subject mean as bar."""
     plt = _plt()
     d = mt[(mt.target == target) & (mt.aggregation != "voxel")]
     if d.empty:
@@ -259,13 +284,14 @@ def plot_group_metrics(mt: pd.DataFrame, target: str, out, title="") -> None:
     d = d[d.aggregation == agg]
     subs = sorted(d["sub"].unique())
     x = {s: i for i, s in enumerate(subs)}
-    fig, axes = plt.subplots(1, len(METRICS), figsize=(3.6 * len(METRICS), 3.6), squeeze=False)
-    for ax, m in zip(axes[0], METRICS):
-        for k, (stream, st) in enumerate(STREAM_STYLE.items()):
+    ms = [m for m in METRICS if m in d]
+    fig, axes = plt.subplots(1, len(ms), figsize=(3.6 * len(ms), 3.6), squeeze=False)
+    for ax, m in zip(axes[0], ms):
+        present = [st for st in STREAM_STYLE if st in set(d.stream)]
+        for k, stream in enumerate(present):
+            st = STREAM_STYLE[stream]
             s = d[d.stream == stream]
-            if s.empty:
-                continue
-            off = -0.15 if k == 0 else 0.15
+            off = (k - (len(present) - 1) / 2) * 0.6 / max(len(present), 1)
             xs = s["sub"].map(x) + off
             ax.scatter(xs, s[m], s=14, color=st["color"], alpha=0.8, label=st["label"], zorder=3)
             means = s.groupby("sub")[m].mean()
@@ -286,9 +312,10 @@ def plot_reliability(rel: pd.DataFrame, target: str, out, title="") -> None:
     if r.empty:
         return
     aggs = [a for a in ("average_before", "average_after") if a in set(r.aggregation)]
-    fig, axes = plt.subplots(len(aggs), len(METRICS), figsize=(3.4 * len(METRICS), 3.0 * len(aggs)), squeeze=False)
+    ms = [m for m in METRICS if m in set(r.metric)]
+    fig, axes = plt.subplots(len(aggs), len(ms), figsize=(3.4 * len(ms), 3.0 * len(aggs)), squeeze=False)
     for i, agg in enumerate(aggs):
-        for j, m in enumerate(METRICS):
+        for j, m in enumerate(ms):
             ax = axes[i, j]
             rr = r[(r.aggregation == agg) & (r.metric == m)].set_index("stream")
             for k, stream in enumerate(s for s in STREAM_STYLE if s in rr.index):
@@ -322,11 +349,12 @@ def plot_stream_agreement(mt: pd.DataFrame, target: str, out, title="", cfg: dic
     label = cfg["label"] if cfg and cfg["label"] in d else None
     idx = ["sub", "ses"] + ([label] if label else [])
     w = d.fillna({label: "unassigned"}) if label else d
-    w = w.pivot_table(index=idx, columns="stream", values=list(METRICS))
+    w = w.pivot_table(index=idx, columns="stream", values=[m for m in METRICS if m in d])
     if "fir" not in w.columns.get_level_values(1) or "glmsingle" not in w.columns.get_level_values(1):
         return
-    fig, axes = plt.subplots(1, len(METRICS), figsize=(3.4 * len(METRICS), 3.4), squeeze=False)
-    for ax, m in zip(axes[0], METRICS):
+    ms = [m for m in METRICS if m in d]
+    fig, axes = plt.subplots(1, len(ms), figsize=(3.4 * len(ms), 3.4), squeeze=False)
+    for ax, m in zip(axes[0], ms):
         xf, yg = w[(m, "fir")], w[(m, "glmsingle")]
         ok = xf.notna() & yg.notna()
         if label:
@@ -369,8 +397,6 @@ def run_group(settings: dict) -> None:
         cstats = condition_stats(mt, cfg)
         cstats.to_csv(gd / f"group_task-{task}_desc-conditions.tsv", sep="\t", index=False)
     n_sub = mt["sub"].nunique()
-    log.info("group: %d subjects, %d sessions, %d targets", n_sub, mt[["sub", "ses"]].drop_duplicates().shape[0],
-             mt.target.nunique())
     fig_dir = out_dir(settings, "figures") / "group"
     fig_dir.mkdir(parents=True, exist_ok=True)
     targets = sorted(mt.loc[mt.aggregation != "voxel", "target"].unique())
@@ -378,16 +404,49 @@ def run_group(settings: dict) -> None:
         log.warning("no region targets in any subject summary: group figures need targets with aggregation "
                     "average_before or average_after in settings.yml (only voxel-level tables were written)")
         return
+    names = [c for c in condition_names(settings) if c in set(mt.condition)] or sorted(mt.condition.unique())
+    focus = (settings.get("group") or {}).get("focus_condition") or names[-1 if len(names) > 1 else 0]
+    if focus not in names:
+        raise ValueError(f"group.focus_condition {focus!r} not among conditions {names}")
+    log.info("group: %d subjects, %d sessions, %d targets, conditions %s (focus: %s)", n_sub,
+             mt[["sub", "ses"]].drop_duplicates().shape[0], mt.target.nunique(), names, focus)
+    mt_f, rel_f = mt[mt.condition == focus], rel[rel.condition == focus]
+    plaw = pd.DataFrame()
+    if len(names) > 1 and any(len(p) for p in settings["data"]["conditions"].values()):
+        plaw = power_law_table(mt, settings, label)
+        plaw.to_csv(gd / f"group_task-{task}_desc-powerlaw.tsv", sep="\t", index=False)
+    hrfch = pd.DataFrame()
+    if len(plaw) and label and "hrftask_fir" in set(mt.stream):
+        hrfch = hrf_change_table(mt, plaw, cfg, duration_measures(settings)[0])
+        hrfch.to_csv(gd / f"group_task-{task}_desc-hrfchange.tsv", sep="\t", index=False)
+    cstats_f = cstats[cstats.condition == focus] if cstats is not None and len(cstats) else cstats
     for t in targets:
-        title = f"group (n={n_sub}) {t}"
+        title = f"group (n={n_sub}) {task} {t}" + (f" [{focus}]" if len(names) > 1 else "")
         pre = fig_dir / f"group_task-{task}_target-{t}"
-        plot_group_curves(tc, t, f"{pre}_hrf.png", title)
-        plot_group_metrics(mt, t, f"{pre}_metrics.png", title)
-        plot_reliability(rel, t, f"{pre}_reliability.png", title)
-        plot_stream_agreement(mt, t, f"{pre}_streams.png", title, cfg if label else None)
+        plot_group_curves(tc, t, f"{pre}_hrf.png", title, focus)
+        plot_group_metrics(mt_f, t, f"{pre}_metrics.png", title)
+        plot_reliability(rel_f, t, f"{pre}_reliability.png", title)
+        plot_stream_agreement(mt_f, t, f"{pre}_streams.png", title, cfg if label else None)
         if label:
-            plot_curves_by_condition(tc, t, cfg, f"{pre}_hrf_by-{label}.png", title)
-            plot_metrics_by_condition(mt, cstats, t, cfg, f"{pre}_metrics_by-{label}.png", title)
+            plot_curves_by_condition(tc, t, cfg, f"{pre}_hrf_by-{label}.png", title, focus)
+            plot_metrics_by_condition(mt_f, cstats_f, t, cfg, f"{pre}_metrics_by-{label}.png", title)
+        if len(names) > 1:
+            plot_task_conditions(tc, mt, t, names, f"{pre}_conditions.png", f"group (n={n_sub}) {task} {t}")
+            if label:
+                plot_task_conditions_by_dose(mt, t, names, cfg, f"{pre}_conditions_by-{label}.png",
+                                             f"group (n={n_sub}) {task} {t}", measure=duration_measures(settings)[0])
+                plot_task_conditions_split(tc, mt, t, names, cfg, duration_measures(settings)[0],
+                                           f"{pre}_conditions_split-{label}.png", f"group (n={n_sub}) {task} {t}")
+            if any(len(p) for p in settings["data"]["conditions"].values()):
+                plot_duration_response(mt, t, settings, f"{pre}_duration.png", f"group (n={n_sub}) {task} {t}")
+                plot_dose_summary(mt, plaw, t, settings, cfg if label else None, f"{pre}_dose_summary.png",
+                                  f"group (n={n_sub}) {task} {t}")
+                if len(hrfch):
+                    plot_hrf_correlation(hrfch, t, cfg, duration_measures(settings)[0],
+                                         f"{pre}_hrf_correlation.png", f"group (n={n_sub}) {task} {t}")
+                if label:
+                    plot_duration_response(mt, t, settings, f"{pre}_duration_by-{label}.png",
+                                           f"group (n={n_sub}) {task} {t}", by=label, order=cfg["order"])
     log.info("group figures for %d targets -> %s", len(targets), fig_dir)
 
 
@@ -404,13 +463,15 @@ def _condition_colors(order):
     return cols
 
 
-def plot_curves_by_condition(tc: pd.DataFrame, target: str, cfg: dict, out, title="") -> None:
+def plot_curves_by_condition(tc: pd.DataFrame, target: str, cfg: dict, out, title="", focus="stim") -> None:
     """Group mean +- SEM per condition (rows: stream, columns: aggregation); subject = mean of its sessions."""
     plt = _plt()
     label, order = cfg["label"], cfg["order"]
-    d = tc[(tc.target == target) & (tc.fold == "all") & (tc.condition == 0) & tc[label].notna()]
+    d = tc[(tc.target == target) & (tc.fold == "all") & (tc.condition == focus) & tc[label].notna()]
     aggs = [a for a in ("average_before", "average_after") if a in set(d.aggregation)]
     streams = [s for s in STREAM_STYLE if s in set(d.stream)]
+    if not streams:
+        return
     if not aggs or not streams:
         return
     cols = _condition_colors(order)
@@ -458,14 +519,17 @@ def plot_metrics_by_condition(mt: pd.DataFrame, stats_df: pd.DataFrame, target: 
     agg = "average_before" if "average_before" in set(sm.aggregation) else sm.aggregation.iloc[0]
     sm = sm[sm.aggregation == agg]
     streams = [s for s in STREAM_STYLE if s in set(sm.stream)]
+    if not streams:
+        return
     cols = _condition_colors(order)
     x = {c: i for i, c in enumerate(order)}
-    fig, axes = plt.subplots(len(streams), len(METRICS), figsize=(3.4 * len(METRICS), 3.3 * len(streams)),
+    ms = [m for m in METRICS if m in sm]
+    fig, axes = plt.subplots(len(streams), len(ms), figsize=(3.4 * len(ms), 3.3 * len(streams)),
                              squeeze=False)
     for i, stream in enumerate(streams):
         s = sm[sm.stream == stream]
         st = stats_df[(stats_df.target == target) & (stats_df.stream == stream) & (stats_df.aggregation == agg)]
-        for j, m in enumerate(METRICS):
+        for j, m in enumerate(ms):
             ax = axes[i, j]
             w = s.pivot_table(index="sub", columns=label, values=m).reindex(columns=[c for c in order if c in set(s[label])])
             for _, row in w.iterrows():
@@ -485,4 +549,563 @@ def plot_metrics_by_condition(mt: pd.DataFrame, stats_df: pd.DataFrame, target: 
     fig.suptitle(f"{title} ({agg.replace('_', ' ')}; grey = subjects{ref_txt})")
     fig.tight_layout()
     fig.savefig(out, dpi=120)
+    plt.close(fig)
+
+
+# ---------------------------------------------------------------------------
+# Multi-condition tasks (e.g. CTS)
+# ---------------------------------------------------------------------------
+def _task_condition_colors(names):
+    import matplotlib
+
+    cmap = matplotlib.colormaps["plasma"]
+    return {c: cmap(x) for c, x in zip(names, np.linspace(0.05, 0.9, max(len(names), 2)))}
+
+
+def _subject_means(df: pd.DataFrame, value: str, keys: list[str]) -> pd.DataFrame:
+    """Average sessions within subject first, then mean +- SEM over subjects."""
+    s = df.groupby(keys + ["sub"])[value].mean().reset_index()
+    g = s.groupby(keys)[value]
+    return pd.DataFrame({"mean": g.mean(), "sem": g.std(ddof=1) / np.sqrt(g.count()), "n": g.count()}).reset_index()
+
+
+def plot_task_conditions(tc: pd.DataFrame, mt: pd.DataFrame, target: str, names: list[str], out, title="") -> None:
+    """Top: group curves per condition, one panel per stream. Bottom: AUC and peak against condition per stream."""
+    plt = _plt()
+    d = tc[(tc.target == target) & (tc.fold == "all")]
+    m = mt[(mt.target == target) & (mt.aggregation != "voxel")]
+    if d.empty or m.empty:
+        return
+    agg = "average_before" if "average_before" in set(d.aggregation) else d.aggregation.iloc[0]
+    d, m = d[d.aggregation == agg], m[m.aggregation == agg]
+    streams = [s for s in STREAM_STYLE if s in set(d.stream)]
+    if not streams:
+        return
+    cols = _task_condition_colors(names)
+    ncol = max(len(streams), 2)
+    fig, axes = plt.subplots(2, ncol, figsize=(4.2 * ncol, 7.4), squeeze=False)
+    for j, stream in enumerate(streams):
+        ax = axes[0, j]
+        g = _subject_means(d[d.stream == stream], "value", ["condition", "time"])
+        for c in names:
+            gc = g[g.condition == c].sort_values("time")
+            if gc.empty:
+                continue
+            ax.plot(gc.time, gc["mean"], color=cols[c], lw=1.6, label=c)
+            ax.fill_between(gc.time, gc["mean"] - gc["sem"], gc["mean"] + gc["sem"], color=cols[c], alpha=0.15, lw=0)
+        fir_t = d[d.stream == "fir"].time
+        if len(fir_t):
+            ax.set_xlim(fir_t.min() - 0.5, fir_t.max() + 0.5)
+        ax.axhline(0, color="k", lw=0.5)
+        ax.axvline(0, color="k", lw=0.5)
+        ax.set(title=STREAM_STYLE[stream]["label"], xlabel="time from onset (s)")
+        if j == 0:
+            ax.set_ylabel("% signal change")
+            ax.legend(frameon=False, fontsize=7, ncol=2)
+    for j in range(len(streams), ncol):
+        axes[0, j].axis("off")
+    x = {c: i for i, c in enumerate(names)}
+    for j, metric in enumerate(("auc", "peak")):
+        ax = axes[1, j]
+        g = _subject_means(m, metric, ["stream", "condition"])
+        for stream in streams:
+            gs = g[g.stream == stream].assign(x=lambda t: t.condition.map(x)).dropna(subset=["x"]).sort_values("x")
+            st = STREAM_STYLE[stream]
+            ax.errorbar(gs.x, gs["mean"], yerr=gs["sem"], color=st["color"], ls=st["ls"], marker="o", ms=4,
+                        capsize=3, label=st["label"])
+        ax.set_xticks(range(len(names)), names, rotation=45, ha="right")
+        ax.axhline(0, color="k", lw=0.5)
+        ax.set(title=METRIC_LABELS[metric], xlabel="condition")
+    axes[1, 0].legend(frameon=False, fontsize=7)
+    for j in range(2, ncol):
+        axes[1, j].axis("off")
+    fig.suptitle(f"{title} ({agg.replace('_', ' ')}; mean +- SEM over subjects)")
+    fig.tight_layout()
+    fig.savefig(out, dpi=120)
+    plt.close(fig)
+
+
+def plot_task_conditions_by_dose(mt: pd.DataFrame, target: str, names: list[str], cfg: dict, out, title="",
+                                 measure: str = "peak") -> None:
+    """Response measure against task condition, one line per dose, one panel per stream."""
+    plt = _plt()
+    label = cfg["label"]
+    m = mt[(mt.target == target) & (mt.aggregation != "voxel") & mt[label].notna()]
+    if m.empty:
+        return
+    agg = "average_before" if "average_before" in set(m.aggregation) else m.aggregation.iloc[0]
+    m = m[m.aggregation == agg]
+    streams = [s for s in STREAM_STYLE if s in set(m.stream)]
+    if not streams:
+        return
+    dcols = _condition_colors(cfg["order"])
+    x = {c: i for i, c in enumerate(names)}
+    fig, axes = plt.subplots(1, len(streams), figsize=(4.4 * len(streams), 3.8), squeeze=False, sharey=True)
+    for ax, stream in zip(axes[0], streams):
+        g = _subject_means(m[m.stream == stream], measure, [label, "condition"])
+        for dose in cfg["order"]:
+            gd = g[g[label] == dose].assign(x=lambda t: t.condition.map(x)).dropna(subset=["x"]).sort_values("x")
+            if gd.empty:
+                continue
+            ax.errorbar(gd.x, gd["mean"], yerr=gd["sem"], color=dcols[dose], marker="o", ms=4, capsize=3,
+                        label=f"{dose} (n={int(gd.n.max())})")
+        ax.set_xticks(range(len(names)), names, rotation=45, ha="right")
+        ax.axhline(0, color="k", lw=0.5)
+        ax.set_title(STREAM_STYLE[stream]["label"])
+    axes[0, 0].set_ylabel(METRIC_LABELS[measure])
+    axes[0, 0].legend(frameon=False, fontsize=7)
+    fig.suptitle(f"{title} ({agg.replace('_', ' ')}; {measure} by {label}, mean +- SEM over subjects)")
+    fig.tight_layout()
+    fig.savefig(out, dpi=120)
+    plt.close(fig)
+
+
+# ---------------------------------------------------------------------------
+# Response against stimulus duration (CTS)
+# ---------------------------------------------------------------------------
+def _durations(settings: dict) -> tuple[dict, dict]:
+    """Total stimulus duration (s) and number of pulses per condition."""
+    conds = settings["data"].get("conditions") or {}
+    return ({c: float(sum(p[1] for p in ps)) for c, ps in conds.items()},
+            {c: len(ps) for c, ps in conds.items()})
+
+
+def plot_duration_response(mt: pd.DataFrame, target: str, settings: dict, out, title="", by: str | None = None,
+                           order: list | None = None, measure: str | None = None) -> None:
+    """Response measure (group.duration_metric) against total stimulus duration (log axis), the measure
+    normalised to the longest single pulse (+ model predictions), and measure / duration.
+
+    Single-pulse conditions form the line; multi-pulse conditions (e.g. isi_64) are open markers at their total
+    duration; conditions without pulses (dur_0) are a dashed baseline. Mean +- SEM over subjects (sessions are
+    averaged within subject first). With ``by`` (e.g. dose), one panel row per stream and one line per level.
+    """
+    plt = _plt()
+    measure = measure or duration_measures(settings)[0]
+    mlab = METRIC_LABELS[measure]
+    dur, npulse = _durations(settings)
+    m = mt[(mt.target == target) & (mt.aggregation != "voxel") & mt.condition.isin(list(dur))]
+    if by:
+        m = m[m[by].notna()]
+    if m.empty or measure not in m:
+        return
+    agg = "average_before" if "average_before" in set(m.aggregation) else m.aggregation.iloc[0]
+    m = m[m.aggregation == agg]
+    streams = [s for s in STREAM_STYLE if s in set(m.stream)]
+    if not streams:
+        return
+    single = sorted([c for c in dur if npulse[c] == 1], key=dur.get)
+    multi = [c for c in dur if npulse[c] > 1]
+    null = [c for c in dur if npulse[c] == 0]
+    ref = single[-1] if single else None
+    preds = settings["data"].get("predictions") or {}
+
+    def series(df):
+        g = _subject_means(df, measure, ["condition"]).set_index("condition")
+        return g
+
+    def draw(ax_auc, ax_norm, ax_gain, g, color, ls, label):
+        xs = [dur[c] for c in single if c in g.index]
+        ys = np.array([g.loc[c, "mean"] for c in single if c in g.index])
+        es = np.array([g.loc[c, "sem"] for c in single if c in g.index])
+        ax_auc.errorbar(xs, ys, yerr=es, color=color, ls=ls, marker="o", ms=4, capsize=3, label=label)
+        for c in multi:
+            if c in g.index:
+                ax_auc.errorbar(dur[c], g.loc[c, "mean"], yerr=g.loc[c, "sem"], color=color, marker="o", ms=7,
+                                mfc="white", capsize=3, ls="none")
+        for c in null:
+            if c in g.index:
+                ax_auc.axhline(g.loc[c, "mean"], color=color, ls="--", lw=0.8)
+        if ref in g.index and g.loc[ref, "mean"] != 0:
+            s = g.loc[ref, "mean"]
+            ax_norm.plot(xs, ys / s, color=color, ls=ls, marker="o", ms=4, label=label)
+            for c in multi:
+                if c in g.index:
+                    ax_norm.plot(dur[c], g.loc[c, "mean"] / s, color=color, marker="o", ms=7, mfc="white", ls="none")
+        ax_gain.plot(xs, ys / np.array(xs), color=color, ls=ls, marker="o", ms=4, label=label)
+        for c in multi:
+            if c in g.index:
+                ax_gain.plot(dur[c], g.loc[c, "mean"] / dur[c], color=color, marker="o", ms=7, mfc="white", ls="none")
+
+    rows = streams if by else [None]
+    fig, axes = plt.subplots(len(rows), 3, figsize=(14, 3.8 * len(rows)), squeeze=False)
+    for i, stream in enumerate(rows):
+        ax_auc, ax_norm, ax_gain = axes[i]
+        if by:
+            cols = _condition_colors(order)
+            for lev in order:
+                g = series(m[(m.stream == stream) & (m[by] == lev)])
+                if len(g):
+                    draw(ax_auc, ax_norm, ax_gain, g, cols[lev], "-", f"{lev} (n={int(g.n.max())})")
+            ax_auc.set_title(f"{STREAM_STYLE[stream]['label']}: {measure}")
+        else:
+            for stream_ in streams:
+                st = STREAM_STYLE[stream_]
+                draw(ax_auc, ax_norm, ax_gain, series(m[m.stream == stream_]), st["color"], st["ls"], st["label"])
+            ax_auc.set_title(mlab)
+        if preds and ref in preds and preds[ref]:
+            xs = [dur[c] for c in single if c in preds]
+            ax_norm.plot(xs, [preds[c] / preds[ref] for c in single if c in preds], color="0.4", lw=1, marker="D",
+                         ms=3, label="Zhou 2018 model prediction")
+            for c in multi:
+                if c in preds:
+                    ax_norm.plot(dur[c], preds[c] / preds[ref], color="0.4", marker="D", ms=6, mfc="white", ls="none")
+        from matplotlib.ticker import NullFormatter, NullLocator
+
+        ticks = sorted({round(dur[c], 4) for c in single + multi})
+        for ax in (ax_auc, ax_norm, ax_gain):
+            ax.set_xscale("log")
+            ax.xaxis.set_minor_locator(NullLocator())
+            ax.xaxis.set_minor_formatter(NullFormatter())
+            ax.set_xticks(ticks, [f"{1000 * t:.0f}" for t in ticks])
+            ax.set_xlabel("total stimulus duration (ms)")
+        ax_auc.set_ylabel(mlab)
+        ax_norm.set(title=f"{measure} relative to {ref}", ylabel=f"relative {measure}")
+        ax_norm.axhline(1, color="k", lw=0.4)
+        ax_gain.set_yscale("log")
+        ax_gain.set(title=f"{measure} / duration (flat = linear summation)", ylabel=f"{measure} per s of stimulation")
+        ax_auc.legend(frameon=False, fontsize=7)
+        if i == 0:
+            ax_norm.legend(frameon=False, fontsize=7)
+    note = "open markers: " + ", ".join(multi) if multi else ""
+    if null:
+        note += ("; " if note else "") + "dashed: " + ", ".join(null)
+    fig.suptitle(f"{title} ({agg.replace('_', ' ')}; mean +- SEM over subjects; {note})")
+    fig.tight_layout()
+    fig.savefig(out, dpi=120)
+    plt.close(fig)
+
+
+# ---------------------------------------------------------------------------
+# Dose summary: power-law fit of the duration curve
+# ---------------------------------------------------------------------------
+def fit_power_law(d: np.ndarray, y: np.ndarray) -> tuple[float, float, float]:
+    """Fit y = A * d**n (least squares on the linear scale, started from a log-log fit). Returns A, n, r^2."""
+    from scipy.optimize import curve_fit
+
+    d, y = np.asarray(d, float), np.asarray(y, float)
+    ok = np.isfinite(d) & np.isfinite(y) & (d > 0)
+    d, y = d[ok], y[ok]
+    if len(d) < 3:
+        return np.nan, np.nan, np.nan
+    pos = y > 0
+    if pos.sum() >= 2:
+        n0, logA0 = np.polyfit(np.log(d[pos]), np.log(y[pos]), 1)
+        p0 = (np.exp(logA0), n0)
+    else:
+        p0 = (max(y.mean(), 1e-3), 0.5)
+    try:
+        (A, n), _ = curve_fit(lambda x, A, n: A * x ** n, d, y, p0=p0, bounds=([0, -2], [np.inf, 3]), maxfev=10000)
+    except (RuntimeError, ValueError):
+        return np.nan, np.nan, np.nan
+    pred = A * d ** n
+    ss = ((y - y.mean()) ** 2).sum()
+    return float(A), float(n), float(1 - ((y - pred) ** 2).sum() / ss) if ss > 0 else np.nan
+
+
+def power_law_table(mt: pd.DataFrame, settings: dict, label: str | None) -> pd.DataFrame:
+    """Per target x stream x subject x dose x measure: power-law fit over single-pulse conditions, + isi/single ratio.
+
+    Measures: ``group.duration_metrics`` (peak, auc, early); ``measure`` column.
+
+    Sessions of the same dose are averaged within subject first. Without dose labels, level 'all' (all sessions).
+    """
+    dur, npulse = _durations(settings)
+    single = [c for c in dur if npulse[c] == 1]
+    multi = [c for c in dur if npulse[c] > 1]
+    m = mt[(mt.aggregation != "voxel") & mt.condition.isin(list(dur))].copy()
+    measures = [x for x in duration_measures(settings)[1] if x in m]
+    if not measures or m.empty:
+        return pd.DataFrame()
+    lab = label or "_level"
+    if not label:
+        m[lab] = "all"
+    m = m[m[lab].notna()]
+    g = m.groupby(["target", "stream", "aggregation", "sub", lab, "condition"], as_index=False)[measures].mean()
+    rows = []
+    for (target, stream, agg, sub, lev), d in g.groupby(["target", "stream", "aggregation", "sub", lab]):
+        for measure in measures:
+            a = d.set_index("condition")[measure]
+            cs = [c for c in single if c in a.index]
+            A, n, r2 = fit_power_law([dur[c] for c in cs], [a[c] for c in cs])
+            row = {"target": target, "stream": stream, "aggregation": agg, "sub": sub, lab: lev, "measure": measure,
+                   "A": A, "n": n, "fit_r2": r2, "n_conditions": len(cs)}
+            for c in multi:        # ratio to the single pulse of the same total duration (e.g. isi_64 / dur_32)
+                same = [s for s in single if abs(dur[s] - dur[c]) < 1e-3]
+                if c in a.index and same and same[0] in a.index and a[same[0]] != 0:
+                    row[f"ratio_{c}_over_{same[0]}"] = float(a[c] / a[same[0]])
+            rows.append(row)
+    out = pd.DataFrame(rows)
+    return out.rename(columns={"_level": "level"}) if not label else out
+
+
+def plot_dose_summary(mt: pd.DataFrame, pl: pd.DataFrame, target: str, settings: dict, cfg: dict | None, out,
+                      title="") -> None:
+    """Rows: streams. Columns: primary measure vs duration per dose with power-law fit; exponent n; scale A;
+    isi/single ratio; exponent n per dose for every measure (robustness: peak / AUC / early window)."""
+    from scipy import stats
+
+    plt = _plt()
+    measure, measures = duration_measures(settings)
+    p_all = pl[pl.target == target]
+    dur, npulse = _durations(settings)
+    single = sorted([c for c in dur if npulse[c] == 1], key=dur.get)
+    label = cfg["label"] if cfg else None
+    lab = label or "level"
+    levels = cfg["order"] if cfg else ["all"]
+    ref = cfg["reference"] if cfg else None
+    p = p_all[p_all.measure == measure] if "measure" in p_all else p_all
+    if p.empty:
+        return
+    agg = "average_before" if "average_before" in set(p.aggregation) else p.aggregation.iloc[0]
+    p, p_all = p[p.aggregation == agg], p_all[p_all.aggregation == agg]
+    m = mt[(mt.target == target) & (mt.aggregation == agg) & mt.condition.isin(single)]
+    if label:
+        m = m[m[label].notna()]
+    else:
+        m = m.assign(level="all")
+    streams = [s for s in STREAM_STYLE if s in set(p.stream)]
+    if not streams:
+        return
+    ratio_col = next((c for c in p.columns if c.startswith("ratio_") and p[c].notna().any()), None)
+    ncol = (4 if ratio_col else 3) + 2          # + veridical-axis panel + exponent-by-measure panel
+    cols = _condition_colors(levels)
+    x = {lev: i for i, lev in enumerate(levels)}
+    fig, axes = plt.subplots(len(streams), ncol, figsize=(4.0 * ncol, 3.3 * len(streams)), squeeze=False)
+    ticks = [dur[c] for c in single]
+    dd = np.geomspace(min(ticks), max(ticks), 50)
+    dd_lin = np.linspace(0, max(ticks) * 1.05, 200)
+    for i, stream in enumerate(streams):
+        ps, ms = p[p.stream == stream], m[m.stream == stream]
+        ax = axes[i, 0]
+        ax_lin = axes[i, 1]
+        lin_ref = None
+        for lev in levels:
+            g = _subject_means(ms[ms[lab] == lev], measure, ["condition"]).set_index("condition")
+            cs = [c for c in single if c in g.index]
+            if not cs:
+                continue
+            xs, ys = np.array([dur[c] for c in cs]), g.loc[cs, "mean"].to_numpy()
+            A, n, _ = fit_power_law(xs, ys)
+            ax.errorbar(xs, ys, yerr=g.loc[cs, "sem"], color=cols[lev], ls="none", marker="o", ms=4, capsize=3)
+            ax_lin.errorbar(1000 * xs, ys, yerr=g.loc[cs, "sem"], color=cols[lev], ls="none", marker="o", ms=4,
+                            capsize=3)
+            if np.isfinite(n):
+                ax.plot(dd, A * dd ** n, color=cols[lev], lw=1.5, label=f"{lev}: n={n:.2f}")
+                ax_lin.plot(1000 * dd_lin, A * dd_lin ** n, color=cols[lev], lw=1.5, label=f"{lev}: n={n:.2f}")
+                if lin_ref is None or lev == ref:
+                    lin_ref = A * max(ticks) ** n                       # linear reference through the longest pulse
+        ax.set_xscale("log")
+        ax.set_xticks(ticks, [f"{1000 * t:.0f}" for t in ticks], minor=False)
+        ax.minorticks_off()
+        ax.set(title=f"{STREAM_STYLE[stream]['label']}: {measure} = A d^n", xlabel="duration (ms)",
+               ylabel=METRIC_LABELS[measure])
+        ax.legend(frameon=False, fontsize=7)
+        # same fits on a veridical (linear) duration axis: the curvature is the exponent
+        if lin_ref is not None:
+            ax_lin.plot(1000 * dd_lin, lin_ref * dd_lin / max(ticks), color="0.5", ls="--", lw=1, label="n = 1 (linear)")
+        ax_lin.set_xlim(0, 1000 * max(ticks) * 1.05)
+        ax_lin.set_ylim(bottom=0)
+        ax_lin.set(title=f"{measure} = A d^n, linear duration axis", xlabel="duration (ms)",
+                   ylabel=METRIC_LABELS[measure])
+        ax_lin.legend(frameon=False, fontsize=7)
+        for j, (col, ylab) in enumerate((("n", "exponent n (1 = linear)"), ("A", f"scale A ({measure} at 1 s)"),
+                                         (ratio_col, f"{measure} ratio " + ratio_col.removeprefix("ratio_")
+                                          .replace("_over_", " / ") if ratio_col else ""))[: ncol - 3], start=2):
+            ax = axes[i, j]
+            w = ps.pivot_table(index="sub", columns=lab, values=col).reindex(columns=[lv for lv in levels
+                                                                                     if lv in set(ps[lab])])
+            for _, row in w.iterrows():
+                ax.plot([x[c] for c in w.columns], row.values, color="0.75", lw=0.8, marker="o", ms=2.5, zorder=1)
+            for lev in w.columns:
+                v = w[lev].dropna()
+                sem = v.std(ddof=1) / np.sqrt(len(v)) if len(v) > 1 else np.nan
+                ax.errorbar(x[lev], v.mean(), yerr=sem, color=cols[lev], marker="s", ms=7, capsize=4, lw=2, zorder=3)
+                if ref and lev != ref and ref in w:
+                    pair = w[[lev, ref]].dropna()
+                    if len(pair) > 2:
+                        pv = stats.ttest_rel(pair[lev], pair[ref]).pvalue
+                        ax.annotate(f"p={pv:.2g}", (x[lev], 1.0), xycoords=("data", "axes fraction"), ha="center",
+                                    va="top", fontsize=7)
+            if col == "n":
+                ax.axhline(1, color="k", lw=0.5, ls="--")
+            if col == ratio_col:
+                ax.axhline(1, color="k", lw=0.5, ls="--")
+            ax.set_xticks(range(len(levels)), levels)
+            ax.set_xlim(-0.5, len(levels) - 0.5)
+            ax.set_title(ylab, fontsize=9)
+        # robustness: exponent per dose for each measure (mean +- SEM over subjects)
+        ax = axes[i, -1]
+        pa = p_all[p_all.stream == stream]
+        mstyle = {"peak": "-", "auc": "--", "early": ":"}
+        for mm in measures:
+            pm = pa[pa.measure == mm] if "measure" in pa else pa
+            gm = pm.groupby(lab)["n"].agg(["mean", "std", "count"]).reindex([lv for lv in levels if lv in set(pm[lab])])
+            ax.errorbar([x[lv] for lv in gm.index], gm["mean"], yerr=gm["std"] / np.sqrt(gm["count"]), color="k",
+                        ls=mstyle.get(mm, "-"), marker="o", ms=4, capsize=3, label=mm, lw=2 if mm == measure else 1)
+        ax.axhline(1, color="k", lw=0.5, ls="--")
+        ax.set_xticks(range(len(levels)), levels)
+        ax.set_xlim(-0.5, len(levels) - 0.5)
+        ax.set_title("exponent n by measure", fontsize=9)
+        ax.legend(frameon=False, fontsize=7)
+    ref_txt = f"; p: paired t vs {ref}, uncorrected" if ref else ""
+    fig.suptitle(f"{title} ({agg.replace('_', ' ')}; measure: {measure}; fits per subject x {lab} on single pulses; "
+                 f"grey = subjects{ref_txt})")
+    fig.tight_layout()
+    fig.savefig(out, dpi=120)
+    plt.close(fig)
+
+
+# ---------------------------------------------------------------------------
+# Dose effects on CTS vs dose effects on the HRF (same voxels)
+# ---------------------------------------------------------------------------
+HRF_METRICS = ("time_to_peak", "fwhm", "undershoot", "peak")
+
+
+def hrf_change_table(mt: pd.DataFrame, pl: pd.DataFrame, cfg: dict, measure: str) -> pd.DataFrame:
+    """Per target x stream x subject x dose (not the reference): change from the reference dose in the power-law
+    exponent n (CTS, ``measure``) and in HRF-task metrics of the same voxels (stream hrftask_fir)."""
+    label, ref = cfg["label"], cfg["reference"]
+    h = mt[(mt.stream == "hrftask_fir") & mt[label].notna()]
+    if h.empty or pl.empty or not ref:
+        return pd.DataFrame()
+    hm = h.groupby(["target", "sub", label])[list(HRF_METRICS)].mean()
+    p = pl[pl.measure == measure] if "measure" in pl else pl
+    rows = []
+    for (target, stream, sub), d in p.groupby(["target", "stream", "sub"]):
+        nn = d.set_index(label)["n"]
+        if ref not in nn or (target, sub, ref) not in hm.index:
+            continue
+        for lev in nn.index:
+            if lev == ref or (target, sub, lev) not in hm.index:
+                continue
+            row = {"target": target, "stream": stream, "sub": sub, label: lev, "delta_n": nn[lev] - nn[ref]}
+            for mtr in HRF_METRICS:
+                row[f"delta_{mtr}"] = hm.loc[(target, sub, lev), mtr] - hm.loc[(target, sub, ref), mtr]
+            rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def plot_hrf_correlation(ch: pd.DataFrame, target: str, cfg: dict, measure: str, out, title="") -> None:
+    """Delta exponent (dose - reference) vs delta HRF-task metric, per stream (rows) and HRF metric (columns)."""
+    from scipy import stats
+
+    plt = _plt()
+    d = ch[ch.target == target] if len(ch) else ch
+    if d.empty:
+        return
+    label, ref = cfg["label"], cfg["reference"]
+    streams = [s for s in STREAM_STYLE if s in set(d.stream)]
+    if not streams:
+        return
+    levels = [lv for lv in cfg["order"] if lv != ref and lv in set(d[label])]
+    cols = _condition_colors(cfg["order"])
+    fig, axes = plt.subplots(len(streams), len(HRF_METRICS), figsize=(3.6 * len(HRF_METRICS), 3.2 * len(streams)),
+                             squeeze=False)
+    for i, stream in enumerate(streams):
+        s = d[d.stream == stream]
+        for j, mtr in enumerate(HRF_METRICS):
+            ax = axes[i, j]
+            xcol = f"delta_{mtr}"
+            txt = []
+            for lev in levels:
+                sl = s[s[label] == lev]
+                ax.scatter(sl[xcol], sl["delta_n"], s=18, color=cols[lev], alpha=0.85, label=lev)
+                ok = sl[[xcol, "delta_n"]].dropna()
+                if len(ok) > 2:
+                    r, pv = stats.pearsonr(ok[xcol], ok["delta_n"])
+                    txt.append(f"{lev}: r={r:.2f} (p={pv:.2g}, n={len(ok)})")
+            ok = s[[xcol, "delta_n"]].dropna()
+            if len(ok) > 2:
+                r, pv = stats.pearsonr(ok[xcol], ok["delta_n"])
+                txt.insert(0, f"all: r={r:.2f} (p={pv:.2g})")
+                b = np.polyfit(ok[xcol], ok["delta_n"], 1)
+                xx = np.linspace(ok[xcol].min(), ok[xcol].max(), 10)
+                ax.plot(xx, np.polyval(b, xx), color="k", lw=0.8)
+            ax.text(0.02, 0.98, "\n".join(txt), transform=ax.transAxes, va="top", fontsize=6.5)
+            ax.axhline(0, color="k", lw=0.4)
+            ax.axvline(0, color="k", lw=0.4)
+            ax.set_xlabel(f"delta HRF-task {METRIC_LABELS[mtr]}", fontsize=8)
+            if j == 0:
+                ax.set_ylabel(f"{STREAM_STYLE[stream]['label']}\ndelta exponent n", fontsize=8)
+        axes[i, 0].legend(frameon=False, fontsize=7, loc="lower right")
+    fig.suptitle(f"{title} (change vs {ref} per subject; n from {measure}; HRF task in the same voxels; 'all' pools "
+                 f"doses, 2 points per subject: not independent)")
+    fig.tight_layout()
+    fig.savefig(out, dpi=120)
+    plt.close(fig)
+
+
+def plot_task_conditions_split(tc: pd.DataFrame, mt: pd.DataFrame, target: str, names: list[str], cfg: dict,
+                               measure: str, out, title="") -> None:
+    """Like plot_task_conditions, one row per dose: curves per condition (one column per stream), then the primary
+    measure and AUC against condition (one line per stream). Shared axes across doses for direct comparison."""
+    plt = _plt()
+    label = cfg["label"]
+    d = tc[(tc.target == target) & (tc.fold == "all") & tc[label].notna()]
+    m = mt[(mt.target == target) & (mt.aggregation != "voxel") & mt[label].notna()]
+    if d.empty or m.empty:
+        return
+    agg = "average_before" if "average_before" in set(d.aggregation) else d.aggregation.iloc[0]
+    d, m = d[d.aggregation == agg], m[m.aggregation == agg]
+    streams = [s for s in STREAM_STYLE if s in set(d.stream)]
+    if not streams:
+        return
+    levels = [lv for lv in cfg["order"] if lv in set(d[label])]
+    metrics = list(dict.fromkeys([measure, "auc"]))
+    ccols = _task_condition_colors(names)
+    ncol = len(streams) + len(metrics)
+    fig, axes = plt.subplots(len(levels), ncol, figsize=(3.6 * ncol, 3.1 * len(levels)), squeeze=False)
+    x = {c: i for i, c in enumerate(names)}
+    fir_t = d[d.stream == "fir"].time
+    for i, lev in enumerate(levels):
+        dl, ml = d[d[label] == lev], m[m[label] == lev]
+        for j, stream in enumerate(streams):
+            ax = axes[i, j]
+            g = _subject_means(dl[dl.stream == stream], "value", ["condition", "time"])
+            n_sub = int(g.n.max()) if len(g) else 0
+            for c in names:
+                gc = g[g.condition == c].sort_values("time")
+                if gc.empty:
+                    continue
+                ax.plot(gc.time, gc["mean"], color=ccols[c], lw=1.5, label=c)
+                ax.fill_between(gc.time, gc["mean"] - gc["sem"], gc["mean"] + gc["sem"], color=ccols[c], alpha=0.15,
+                                lw=0)
+            if len(fir_t):
+                ax.set_xlim(fir_t.min() - 0.5, fir_t.max() + 0.5)
+            ax.axhline(0, color="k", lw=0.5)
+            ax.axvline(0, color="k", lw=0.5)
+            ax.set_title(f"{lev}: {STREAM_STYLE[stream]['label']} (n={n_sub})", fontsize=9)
+            if j == 0:
+                ax.set_ylabel("% signal change")
+            if i == len(levels) - 1:
+                ax.set_xlabel("time from onset (s)")
+            if i == 0 and j == 0:
+                ax.legend(frameon=False, fontsize=6, ncol=2)
+        for k, metric in enumerate(metrics):
+            ax = axes[i, len(streams) + k]
+            g = _subject_means(ml, metric, ["stream", "condition"])
+            for stream in streams:
+                gs = g[g.stream == stream].assign(x=lambda t: t.condition.map(x)).dropna(subset=["x"]).sort_values("x")
+                st = STREAM_STYLE[stream]
+                ax.errorbar(gs.x, gs["mean"], yerr=gs["sem"], color=st["color"], ls=st["ls"], marker="o", ms=3,
+                            capsize=2, label=st["label"])
+            ax.set_xticks(range(len(names)), names if i == len(levels) - 1 else [], rotation=45, ha="right")
+            ax.axhline(0, color="k", lw=0.5)
+            ax.set_title(f"{lev}: {METRIC_LABELS[metric]}", fontsize=9)
+            if i == 0 and k == 0:
+                ax.legend(frameon=False, fontsize=6)
+    # shared y per column type across doses
+    for j in range(ncol):
+        lims = [axes[i, j].get_ylim() for i in range(len(levels))]
+        lo, hi = min(l[0] for l in lims), max(l[1] for l in lims)
+        for i in range(len(levels)):
+            axes[i, j].set_ylim(lo, hi)
+    curve_lims = [axes[i, j].get_ylim() for i in range(len(levels)) for j in range(len(streams))]
+    lo, hi = min(l[0] for l in curve_lims), max(l[1] for l in curve_lims)
+    for i in range(len(levels)):
+        for j in range(len(streams)):
+            axes[i, j].set_ylim(lo, hi)
+    fig.suptitle(f"{title} ({agg.replace('_', ' ')}; split by {label}; mean +- SEM over subjects)")
+    fig.tight_layout()
+    fig.savefig(out, dpi=110)
     plt.close(fig)

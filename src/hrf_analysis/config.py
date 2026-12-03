@@ -20,6 +20,7 @@ STAGES = {
     "confounds": "confounds",
     "fir": "fir",
     "glmsingle": "glmsingle",
+    "twostage": "twostage",
     "summary": "summary",
     "figures": "figures",
 }
@@ -64,12 +65,66 @@ def _resolve_paths(paths: dict) -> dict:
     return {k: Path(v).expanduser() for k, v in resolved.items()}
 
 
-def load_settings(path: str | Path | None = None, overrides: list[str] | None = None) -> dict:
-    """Load settings.yml, apply overrides, resolve paths (``settings['paths']`` become Path objects)."""
+def _deep_merge(base: dict, extra: dict) -> dict:
+    out = copy.deepcopy(base)
+    for k, v in (extra or {}).items():
+        out[k] = _deep_merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else copy.deepcopy(v)
+    return out
+
+
+def select_task(settings: dict, task: str) -> dict:
+    """Settings for one task: ``data.task`` set, ``tasks.<task>`` applied.
+
+    ``tasks.<task>`` may hold ``stimdur``, ``conditions`` (name -> list of [pulse onset s, pulse duration s] relative
+    to event onset, in design-matrix column order), ``glmsingle_drop`` (condition names left out of GLMsingle) and
+    blocks merged into the top-level settings (e.g. ``fir``, ``glmsingle``). The pseudo-task of the joint GLMsingle fit
+    (``joint.name``, default HRFCTS) uses the conditions of its member tasks.
+    """
+    s = copy.deepcopy(settings)
+    tasks = s.get("tasks") or {}
+    joint = s.get("joint") or {}
+    s["data"]["task"] = task
+    if task == joint.get("name", "HRFCTS") and task not in tasks:
+        s["data"]["conditions"] = {}
+        for t in joint.get("tasks", []):
+            sub_s = select_task(settings, t)
+            drop = set(sub_s["data"].get("glmsingle_drop", []))
+            s["data"]["conditions"].update({c: v for c, v in sub_s["data"]["conditions"].items() if c not in drop})
+        s["data"]["stimdur"] = joint.get("stimdur", s["data"].get("stimdur"))
+        s["data"]["glmsingle_drop"] = []
+        # targets of the first member task that defines its own (CTS), so the joint fit's ROI-average
+        # pseudo-voxels are the target task's regions
+        for t in joint.get("tasks", []):
+            if "targets" in (tasks.get(t) or {}):
+                s["targets"] = copy.deepcopy(tasks[t]["targets"])
+                break
+        return _deep_merge(s, {k: v for k, v in joint.items() if k in ("slurm", "glmsingle")})
+    spec = tasks.get(task)
+    if spec is None:
+        if tasks:
+            raise ValueError(f"task {task!r} not in settings 'tasks' ({sorted(tasks)})")
+        s["data"].setdefault("conditions", {"stim": [[0.0, s["data"]["stimdur"]]]})
+        return s
+    spec = copy.deepcopy(spec)
+    for key in ("stimdur", "conditions", "glmsingle_drop", "predictions"):
+        if key in spec:
+            s["data"][key] = spec.pop(key)
+    s["data"].setdefault("conditions", {"stim": [[0.0, s["data"]["stimdur"]]]})
+    s["data"].setdefault("glmsingle_drop", [])
+    return _deep_merge(s, spec)
+
+
+def condition_names(settings: dict) -> list[str]:
+    return list(settings["data"]["conditions"])
+
+
+def load_settings(path: str | Path | None = None, overrides: list[str] | None = None, task: str | None = None) -> dict:
+    """Load settings.yml, select the task, apply overrides, resolve paths (``paths`` become Path objects)."""
     path = Path(path) if path else DEFAULT_SETTINGS
     with open(path) as f:
         settings = yaml.safe_load(f)
-    settings = apply_overrides(copy.deepcopy(settings), overrides)
+    settings = select_task(settings, task or settings["data"]["task"])
+    settings = apply_overrides(settings, overrides)
     settings["paths"] = _resolve_paths(settings["paths"])
     settings["_source"] = str(path.resolve())
     return settings
@@ -123,6 +178,10 @@ def discover_sessions(settings: dict, subs=None, require_bold: bool = True) -> l
     """All (sub-XX, ses-YY) with an HRF design matrix (and, optionally, BOLD runs in aot_prep)."""
     from . import io  # local import to avoid a cycle
 
+    members = io.member_tasks(settings)
+    if members:                      # joint pseudo-task: sessions present for every member task
+        sets = [set(discover_sessions(select_task(settings, t), subs, require_bold)) for t in members]
+        return sorted(set.intersection(*sets))
     root = settings["paths"]["design_matrices"]
     task = settings["data"]["task"]
     wanted = {sub_label(s, settings) for s in subs} if subs else None

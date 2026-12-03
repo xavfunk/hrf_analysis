@@ -50,20 +50,31 @@ class Context:
             self._mean_epi = mean_epi(self.settings, self.sub, self.ses)
         return self._mean_epi
 
-    def relative_epi(self, fwhm_mm: float) -> np.ndarray:
+    def mean_epi_all(self) -> np.ndarray:
+        """Mean EPI averaged over all sessions of the subject (same task): a session-independent reference."""
+        if ("mean_epi_all",) not in self._roi_cache:
+            from .config import discover_sessions
+            from .masks import mean_epi
+
+            sess = [s for _, s in discover_sessions(self.settings, [self.sub])]
+            self._roi_cache[("mean_epi_all",)] = np.mean([mean_epi(self.settings, self.sub, s) for s in sess], 0)
+        return self._roi_cache[("mean_epi_all",)]
+
+    def relative_epi(self, fwhm_mm: float, all_sessions: bool = False) -> np.ndarray:
         """Mean EPI / local mean (Gaussian, normalised within the brain mask so edges are not darkened)."""
-        key = ("relative_epi", fwhm_mm)
+        key = ("relative_epi", fwhm_mm, all_sessions)
         if key not in self._roi_cache:
             from scipy import ndimage
 
             brain = self.masks["brain"].astype(np.float32)
             vox = np.sqrt((self.ref.affine[:3, :3] ** 2).sum(0))
             sigma = fwhm_mm / 2.3548 / vox
-            num = ndimage.gaussian_filter(self.mean_epi() * brain, sigma)
+            epi = self.mean_epi_all() if all_sessions else self.mean_epi()
+            num = ndimage.gaussian_filter(epi * brain, sigma)
             den = ndimage.gaussian_filter(brain, sigma)
             with np.errstate(divide="ignore", invalid="ignore"):
                 local = np.where(den > 1e-3, num / den, 0)
-                rel = np.where((local > 0) & (brain > 0), self.mean_epi() / local, 0)
+                rel = np.where((local > 0) & (brain > 0), epi / local, 0)
             self._roi_cache[key] = rel.astype(np.float32)
         return self._roi_cache[key]
 
@@ -81,19 +92,30 @@ class Context:
         if metric in INTERNAL_METRICS:
             stream, desc = INTERNAL_METRICS[metric]
             source = spec.get("metric_source", "other_sessions")
+            mtask = spec.get("metric_task") or self.settings["data"]["task"]
+            msettings = self.settings
+            if mtask != self.settings["data"]["task"]:
+                from .config import select_task
+
+                msettings = select_task(self.settings, mtask)     # e.g. CTS voxels selected on HRF-task cvR2
             if source == "same_session":
-                log.warning("target %s: selecting on %s from the same session (double dipping)", spec["name"], metric)
+                if mtask == self.settings["data"]["task"]:
+                    log.warning("target %s: selecting on %s from the same session (double dipping)",
+                                spec["name"], metric)
                 sessions = [self.ses]
-            elif source == "other_sessions":
+            elif source in ("other_sessions", "all_sessions"):
                 from .config import discover_sessions
 
-                sessions = [s for _, s in discover_sessions(self.settings, [self.sub], require_bold=False)
-                            if s != self.ses]
+                sessions = [s for _, s in discover_sessions(msettings, [self.sub], require_bold=False)
+                            if source == "all_sessions" or s != self.ses]
+                if source == "all_sessions" and mtask == self.settings["data"]["task"]:
+                    log.warning("target %s: %s pooled over all sessions includes this session (mild double dipping)",
+                                spec["name"], metric)
             else:
                 raise ValueError(f"Unknown metric_source {source!r}")
             maps = []
             for ses in sessions:
-                p = result_path(self.settings, stream, self.sub, ses, desc, create=False)
+                p = result_path(msettings, stream, self.sub, ses, desc, create=False)
                 if p.exists():
                     maps.append(np.asanyarray(nib.load(p).dataobj, dtype=np.float32))
             if not maps:
@@ -144,10 +166,11 @@ def intensity_keep(ctx: Context, spec: dict, region: np.ndarray) -> np.ndarray:
     if not pct:
         return np.ones(region.shape, bool)
     ref = spec.get("low_intensity_reference", "global")
+    all_s = spec.get("low_intensity_source", "session") == "all_sessions"     # session-independent exclusion
     if ref == "global":
-        m = ctx.mean_epi()
+        m = ctx.mean_epi_all() if all_s else ctx.mean_epi()
     elif ref == "local":
-        m = ctx.relative_epi(float(spec.get("low_intensity_fwhm_mm", 8.0)))
+        m = ctx.relative_epi(float(spec.get("low_intensity_fwhm_mm", 8.0)), all_sessions=all_s)
     else:
         raise ValueError(f"target {spec['name']}: unknown low_intensity_reference {ref!r}")
     scope = ctx.masks["brain"] if spec.get("low_intensity_scope", "region") == "brain" else region & ctx.masks["brain"]

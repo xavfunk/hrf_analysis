@@ -31,6 +31,76 @@ data:
   onset_shift_s: 0.0                # added to all onsets (e.g. to account for the slice-timing reference)
   exclude: {}                       # e.g. {"19": ["ses-02_run-03"]}
 
+# ---------------------------------------------------------------------------
+# Tasks (select with --task; default data.task). Conditions are listed in design-matrix column order as
+# name: [[pulse onset (s), pulse duration (s)], ...] relative to the event onset (used by the two-stage fit).
+# ---------------------------------------------------------------------------
+tasks:
+  HRF:
+    stimdur: 1.6
+    conditions:
+      stim: [[0.0, 1.6]]
+  CTS:
+    stimdur: 0.267                 # GLMsingle takes one duration for all conditions (legacy script: 267 ms)
+    conditions:                    # dur_N = N frames at 120 Hz
+      dur_0:  []                   # null trial: in FIR, never in GLMsingle / two-stage
+      dur_2:  [[0.0, 0.016667]]
+      dur_4:  [[0.0, 0.033333]]
+      dur_8:  [[0.0, 0.066667]]
+      dur_16: [[0.0, 0.133333]]
+      dur_32: [[0.0, 0.266667]]
+      dur_64: [[0.0, 0.533333]]
+      isi_64: [[0.0, 0.133333], [0.666667, 0.133333]]   # two 133 ms pulses, 533 ms gap
+    glmsingle_drop: [dur_0]
+    # optional model predictions per condition, drawn (normalised) in the duration figures as "Zhou 2018 model
+    # prediction" (divisive-normalisation model values from the legacy script); remove or replace as needed
+    predictions: {dur_2: 2.08, dur_4: 2.57, dur_8: 3.14, dur_16: 3.74, dur_32: 4.47, dur_64: 5.54, isi_64: 6.21}
+    group: {focus_condition: dur_64}   # condition shown in the single-condition group figures
+    # CTS has 6 runs x 226 volumes per session: FIR peaked at 24 GB on sub-19 (HRF: 6.5 GB)
+    slurm: {steps: {fir: {time: "02:00:00", mem: 40G, cpus: 2}, glmsingle: {time: "04:00:00", mem: 56G, cpus: 2},
+                    twostage: {time: "02:00:00", mem: 40G, cpus: 2}}}
+    # CTS voxels are selected on the HRF task of the same session (independent data, no double dipping)
+    targets:
+      - {name: brain_vox,       selection: all_in_mask, mask: brain, aggregation: voxel}
+      - {name: cortex_after,    selection: roi, roi: FScortexGM, aggregation: average_after}
+      - {name: hrf500_before,   selection: roi_topk, roi: FScortexGM, metric: fir_cvr2, metric_task: HRF, metric_source: same_session, k: 500, aggregation: average_before}
+      - {name: hrf500_after,    selection: roi_topk, roi: FScortexGM, metric: fir_cvr2, metric_task: HRF, metric_source: same_session, k: 500, aggregation: average_after}
+      - {name: hrf500lv_before, selection: roi_topk, roi: FScortexGM, metric: fir_cvr2, metric_task: HRF, metric_source: same_session, k: 500, exclude_low_intensity: 20, low_intensity_reference: local, aggregation: average_before}
+      - {name: hrf500lv_after,  selection: roi_topk, roi: FScortexGM, metric: fir_cvr2, metric_task: HRF, metric_source: same_session, k: 500, exclude_low_intensity: 20, low_intensity_reference: local, aggregation: average_after}
+      # fixed voxel set: the same voxels in every session (selection on the HRF task pooled over all sessions,
+      # low-intensity exclusion on the mean EPI of all sessions); robustness check against session-wise selection
+      - {name: hrf500fix_before,   selection: roi_topk, roi: FScortexGM, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, k: 500, aggregation: average_before}
+      - {name: hrf500fix_after,    selection: roi_topk, roi: FScortexGM, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, k: 500, aggregation: average_after}
+      - {name: hrf500lvfix_before, selection: roi_topk, roi: FScortexGM, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, k: 500, exclude_low_intensity: 20, low_intensity_reference: local, low_intensity_source: all_sessions, aggregation: average_before}
+      - {name: hrf500lvfix_after,  selection: roi_topk, roi: FScortexGM, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, k: 500, exclude_low_intensity: 20, low_intensity_reference: local, low_intensity_source: all_sessions, aggregation: average_after}
+
+# GLMsingle on HRF + CTS runs of a session in one fit (pseudo-task name below). One stimulus duration for all
+# conditions: a compromise between CTS (17-800 ms) and HRF (1.6 s) trials.
+joint:
+  name: HRFCTS
+  tasks: [CTS, HRF]
+  stimdur: 0.5
+  slurm: {steps: {glmsingle: {time: "08:00:00", mem: 96G, cpus: 2}}}   # 8 runs per session; CTS alone (6 runs) peaked at 33 GB, the joint fit swapped on a 64 GB laptop
+
+# Two-stage: per-voxel HRF from the HRF task, then a fixed-HRF GLM of the target task with each condition's
+# actual pulses convolved. Sources: glmsingle (library index of the HRF-task fit) | fir (double gamma fitted to
+# the voxel's HRF-task FIR).
+twostage:
+  hrf_task: HRF
+  target_task: CTS
+  sources: [glmsingle, fir]
+  dt: 0.05                         # s, resolution of the convolution
+  fir_fit_r2_min: 0.0              # voxels whose double-gamma fit to the FIR is worse fall back to the ROI/brain median HRF
+
+# Simulation check (python -m hrf_analysis simcheck --task CTS): identical neural compression in every session,
+# each session's own measured HRF vs one common HRF -> how far can HRF shape + noise move the exponent n?
+simcheck:
+  targets: [hrf500lv_before, hrf500lvfix_before]
+  n_true: 0.3                       # simulated exponent (response area = A * d**n)
+  A: 10.0                           # response area at 1 s (% x s); ~ the observed placebo fits
+  n_reps: 200
+  seed: 0
+
 masks:
   method: python                    # python | freesurfer_cli (needs mri_binarize / mri_convert on PATH)
   erode: 3                          # erosion iterations of the WM+CSF mask (in FreeSurfer 1 mm space, as in prf_analysis)
@@ -77,6 +147,10 @@ glmsingle:
 #   aggregation: voxel | average_before | average_after
 #   metric:      fir_cvr2 | fir_r2 | glmsingle_r2 | path to a NIfTI pattern with {sub}/{ses}
 #   metric_source (for fir_*/glmsingle_*): other_sessions (default, avoids double dipping) | same_session
+#   metric_source: all_sessions  pools the metric over all sessions -> the same voxels in every session (fixed set);
+#                 combine with low_intensity_source: all_sessions for a session-independent low-intensity exclusion
+#   metric_task:  take the metric from another task, e.g. CTS targets selected on HRF-task fir_cvr2 of the same
+#                 session (metric_task: HRF, metric_source: same_session): independent data, no double dipping
 #   exclude_low_intensity: <pct>  drop the pct % darkest voxels of the session's mean EPI (vein proxy), computed
 #                                 within the target's region (low_intensity_scope: region | brain); before top-k.
 #                                 low_intensity_reference: global (raw intensity) | local (relative to an
@@ -111,9 +185,12 @@ group:
   condition_order: [placebo, 5 mg, 10 mg]
   condition_reference: placebo          # paired differences are computed against this condition
   condition_ignore: [none]              # labels treated as "no condition" (e.g. ses-00)
+  duration_metric: peak                 # outcome for duration curves / power-law fits: peak | auc | early
+  duration_metrics: [peak, auc, early]  # all fitted (robustness panel in the dose summary, powerlaw table)
 
 summary:
   upsample_dt: 0.1                  # s, for HRF metrics (cubic spline)
+  early_window_s: [2.0, 5.0]        # 'early' metric: mean response over the rising phase
   plots: true
 
 slurm:
@@ -126,5 +203,7 @@ slurm:
     confounds: {time: "00:30:00", mem: 16G, cpus: 2}
     fir:       {time: "00:30:00", mem: 16G, cpus: 2}   # sub-19 local: ~20 s/session, 6.5 GB
     glmsingle: {time: "01:00:00", mem: 24G, cpus: 2}   # sub-19 local: ~6.5 min/session, 10.8 GB, ~1 core
+    twostage:  {time: "01:00:00", mem: 24G, cpus: 2}
     summarize: {time: "00:30:00", mem: 16G, cpus: 1}
     group:     {time: "00:30:00", mem: 8G,  cpus: 1}
+    simcheck:  {time: "01:00:00", mem: 16G, cpus: 1}

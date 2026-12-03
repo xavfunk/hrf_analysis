@@ -20,7 +20,7 @@ import pandas as pd
 
 from . import io
 from .confounds import canonical_regressor, dct_basis, load_confounds, orthogonalize
-from .config import result_path
+from .config import condition_names, result_path
 from .epochs import epoch_average
 
 log = logging.getLogger(__name__)
@@ -207,7 +207,8 @@ def run_fir(settings: dict, sub, ses, overwrite: bool = False, target_names=None
         y = preclean(y, design)
 
     meta = {
-        "times": design.times.tolist(), "n_cond": design.n_cond, "tr": settings["data"]["tr"],
+        "times": design.times.tolist(), "n_cond": design.n_cond, "conditions": condition_names(settings),
+        "tr": settings["data"]["tr"],
         "runs": sess.runs, "bold": [p.name for p in sess.bold_paths],
         "confounds": settings["confounds"], "fir": settings["fir"], "psc": settings["psc"],
     }
@@ -239,7 +240,7 @@ def run_fir(settings: dict, sub, ses, overwrite: bool = False, target_names=None
     y_reg = average_timeseries(y, brain, targets)
     res = fit(design, y_reg)
     rows, metrics = [], []
-    labels = _bin_labels(design)
+    labels = _bin_labels(design, condition_names(settings))
     for j, t in enumerate(targets):
         for (cond, time), b in zip(labels, res["betas"][:, j]):
             rows.append({"target": t.name, "condition": cond, "time": time, "fold": "all", "beta": b})
@@ -258,12 +259,15 @@ def run_fir(settings: dict, sub, ses, overwrite: bool = False, target_names=None
     ep_rows = []
     y_runs = np.split(y_clean, np.cumsum([r.shape[0] for r in runs])[:-1])
     for j, t in enumerate(targets):
-        times, mean, sem, n = epoch_average([yr[:, j] for yr in y_runs], sess.designs, settings)
-        ep_rows += [{"target": t.name, "time": tt, "mean": m, "sem": s, "n_epochs": n}
-                    for tt, m, s in zip(times, mean, sem)]
+        for c, cname in enumerate(condition_names(settings)):
+            times, mean, sem, n = epoch_average([yr[:, j] for yr in y_runs], sess.designs, settings, condition=c)
+            ep_rows += [{"target": t.name, "condition": cname, "time": tt, "mean": m, "sem": s, "n_epochs": n}
+                        for tt, m, s in zip(times, mean, sem)]
     pd.DataFrame(ep_rows).to_csv(result_path(settings, "fir", sub, ses, "epochs", "tsv"), sep="\t", index=False)
     log.info("region FIR written for %s", [t.name for t in targets])
 
 
-def _bin_labels(design: Design) -> list[tuple[int, float]]:
-    return [(c, float(t)) for c in range(design.n_cond) for t in design.times]
+def _bin_labels(design: Design, names: list[str]) -> list[tuple[str, float]]:
+    if len(names) != design.n_cond:
+        raise ValueError(f"{design.n_cond} design conditions but {len(names)} condition names")
+    return [(names[c], float(t)) for c in range(design.n_cond) for t in design.times]

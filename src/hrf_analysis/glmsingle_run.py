@@ -25,7 +25,7 @@ import numpy as np
 import pandas as pd
 
 from . import io
-from .config import file_prefix, out_dir, result_path
+from .config import condition_names, file_prefix, out_dir, result_path
 
 log = logging.getLogger(__name__)
 
@@ -88,7 +88,23 @@ def run_glmsingle(settings: dict, sub, ses, overwrite: bool = False, target_name
         # be meaningless for a voxel list (we make proper map figures from the NIfTIs instead)
         data.append(np.ascontiguousarray(y.T, dtype=np.float32))
     n_total = data[0].shape[0]
-    design = [dm.astype(float) for dm in sess.designs]
+    names = condition_names(settings)
+    drop = set(d.get("glmsingle_drop") or [])
+    keep = [k for k, c in enumerate(names) if c not in drop]
+    names = [names[k] for k in keep]
+    design = [dm[:, keep].astype(float) for dm in sess.designs]
+    if drop:
+        log.info("GLMsingle conditions: %s (dropped: %s)", names, sorted(drop))
+    # condition of each single trial, in GLMsingle's order (runs, then volumes; one condition per volume)
+    trial_cond = []
+    for dm in design:
+        for row in dm:
+            hit = np.flatnonzero(row)
+            if len(hit) > 1:
+                raise ValueError("two conditions share an onset volume, which GLMsingle does not allow")
+            if len(hit):
+                trial_cond.append(int(hit[0]))
+    trial_cond = np.asarray(trial_cond)
 
     opt = {
         "wantlibrary": g["wantlibrary"], "wantglmdenoise": g["wantglmdenoise"], "wantfracridge": g["wantfracridge"],
@@ -108,7 +124,7 @@ def run_glmsingle(settings: dict, sub, ses, overwrite: bool = False, target_name
         raise ValueError(f"Unknown glmsingle.noise_pool {g['noise_pool']!r}")
 
     session_dir = out_dir(settings, "glmsingle", sub, ses)
-    raw_dir = session_dir / "glmsingle_raw"                        # GLMsingle wipes this folder
+    raw_dir = session_dir / f"glmsingle_raw_task-{d['task']}"       # GLMsingle wipes this folder
     fig_dir = (out_dir(settings, "figures", sub) / f"{file_prefix(settings, sub, ses)}_glmsingle"
                if g.get("save_figures", True) else None)          # GLMsingle wipes this folder too
     # GLMsingle creates/wipes ./GLMestimatesingletrial* in the working directory when no folder is given;
@@ -143,7 +159,11 @@ def run_glmsingle(settings: dict, sub, ses, overwrite: bool = False, target_name
     # type D (final model). hrfindex is 1-based (0 = outside the fit mask)
     save("hrfindex", hrf_idx[vox] + 1, 0)
     save("r2", r2[vox])
+    if betas.shape[1] != len(trial_cond):
+        raise RuntimeError(f"{betas.shape[1]} GLMsingle betas but {len(trial_cond)} trials in the design")
+    cond_betas = np.stack([betas[:, trial_cond == c].mean(1) for c in range(len(names))], 1)   # (V, n_cond)
     save("meanbeta", betas[vox].mean(1))
+    save("condbetas", cond_betas[vox] if len(names) > 1 else cond_betas[vox, 0])
     save("meanvol", meanvol[vox], 0)
     save("betas", betas[vox], 0)
     save("hrfindexrun", flat(typed, "HRFindexrun")[vox] + 1, 0)   # per run (one volume per run)
@@ -157,7 +177,9 @@ def run_glmsingle(settings: dict, sub, ses, overwrite: bool = False, target_name
     if pool is not None:
         save("noisepool", pool[vox].astype(np.float32), 0)
 
-    meta = {"runs": sess.runs, "n_trials": int(betas.shape[1]), "pcnum": int(np.asarray(typed["pcnum"]).item()),
+    meta = {"runs": sess.runs, "bold": [p.name for p in sess.bold_paths], "conditions": names,
+            "n_trials_per_condition": {c: int((trial_cond == k).sum()) for k, c in enumerate(names)},
+            "stimdur": d["stimdur"], "n_trials": int(betas.shape[1]), "pcnum": int(np.asarray(typed["pcnum"]).item()),
             "noise_pool": g["noise_pool"], "noise_pool_voxels": None if pool is None else int(pool.sum()),
             "hrfindex": "1-based index into glmsingle getcanonicalhrflibrary(stimdur, tr)", "glmsingle": g}
     result_path(settings, "glmsingle", sub, ses, "glmsingle", "json").write_text(json.dumps(meta, indent=2, default=str))
@@ -166,10 +188,12 @@ def run_glmsingle(settings: dict, sub, ses, overwrite: bool = False, target_name
         rows = []
         for j, t in enumerate(targets):
             k = n_vox + j
-            b = betas[k]
-            rows.append({"target": t.name, "n_voxels": t.n_voxels, "hrfindex": int(hrf_idx[k]) + 1, "r2": r2[k],
-                         "meanbeta": b.mean(), "sembeta": b.std(ddof=1) / np.sqrt(len(b)) if len(b) > 1 else np.nan,
-                         "hrfindex_runs": ",".join(str(int(i) + 1) for i in flat(typed, "HRFindexrun")[k])})
+            for c, cname in enumerate(names):
+                b = betas[k, trial_cond == c]
+                rows.append({"target": t.name, "condition": cname, "n_voxels": t.n_voxels,
+                             "hrfindex": int(hrf_idx[k]) + 1, "r2": r2[k], "n_trials": len(b), "meanbeta": b.mean(),
+                             "sembeta": b.std(ddof=1) / np.sqrt(len(b)) if len(b) > 1 else np.nan,
+                             "hrfindex_runs": ",".join(str(int(i) + 1) for i in flat(typed, "HRFindexrun")[k])})
         pd.DataFrame(rows).to_csv(result_path(settings, "glmsingle", sub, ses, "regions", "tsv"), sep="\t", index=False)
 
     if fig_dir is not None:

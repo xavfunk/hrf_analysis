@@ -42,12 +42,35 @@ def make_labels():
     return lab, roi
 
 
-def make_run(rng, design_col, lab, roi, amp=2.0, noise_amp=1.5):
+# CTS conditions in design order: pulses [[onset, duration], ...] (same as settings.yml tasks.CTS)
+CTS_PULSES = [[], [[0, 2 / 120]], [[0, 4 / 120]], [[0, 8 / 120]], [[0, 16 / 120]], [[0, 32 / 120]],
+              [[0, 64 / 120]], [[0, 16 / 120], [80 / 120, 16 / 120]]]
+CTS_DUR = np.array([sum(p[1] for p in ps) for ps in CTS_PULSES])
+CTS_GAIN = np.where(CTS_DUR > 0, CTS_DUR, 1.0) ** -0.5          # true gain per second: sub-linear summation
+
+
+def cts_response(dms_run, amp=16.0, dt=0.01):
+    """Synthetic CTS response (N_DES,): sum over events of gain_c * (pulses_c conv unit-integral HRF)."""
+    tf = np.arange(0, N_DES * TR + 40, dt)
+    h = true_hrf(np.arange(0, 32, dt))
+    h /= h.sum() * dt
+    stim = np.zeros(len(tf))
+    for c, pulses in enumerate(CTS_PULSES):
+        for row in np.flatnonzero(dms_run[:, c]):
+            for on, dur in pulses:
+                a = int(round((row * TR + on) / dt))
+                stim[a:a + max(1, int(round(dur / dt)))] += amp * CTS_GAIN[c]
+    resp = np.convolve(stim, h)[: len(tf)] * dt
+    return resp[np.round(np.arange(N_DES) * TR / dt).astype(int)]
+
+
+def make_run(rng, design_col, lab, roi, amp=2.0, noise_amp=1.5, resp=None):
     t = np.arange(N_DES) * TR
     # neural events -> BOLD response sampled at TR (onsets on the TR grid)
-    resp = np.zeros(N_DES)
-    for i in np.flatnonzero(design_col):
-        resp += stim_response(t - t[i])
+    if resp is None:
+        resp = np.zeros(N_DES)
+        for i in np.flatnonzero(design_col):
+            resp += stim_response(t - t[i])
     # structured noise: 3 smooth sources present in WM/CSF and leaking into cortex
     src = np.stack([np.convolve(rng.standard_normal(N_DES), np.ones(6) / 6, "same") for _ in range(3)], 1)
     src = (src - src.mean(0)) / src.std(0)
@@ -90,6 +113,19 @@ def dataset(tmp_path_factory):
         dd = root / "design_matrices" / sub / ses
         dd.mkdir(parents=True)
         np.save(dd / f"{sub}_{ses}_task-HRF_dms.npy", dms)
+        # CTS: 2 runs, 8 conditions x 2 events, ISI 8-10 TRs (separate RNG so the HRF data stay unchanged)
+        rng_c = np.random.default_rng(100 + int(ses[-2:]))
+        dms_c = np.zeros((2, N_DES, 8))
+        for r in range(2):
+            order = rng_c.permutation(np.repeat(np.arange(8), 2))
+            onset = 8
+            for c in order:
+                dms_c[r, onset, c] = 1
+                onset += int(rng_c.integers(8, 11))
+            img = make_run(rng_c, None, lab, roi, amp=1.0, resp=cts_response(dms_c[r]))
+            name = f"{sub}_{ses}_task-CTS_rec-nordicstc_run-{r + 1:02d}_part-mag_bold_space-T1w_res-1p25mm_transform-affine.nii.gz"
+            nib.Nifti1Image(img, AFFINE).to_filename(func / name)
+        np.save(dd / f"{sub}_{ses}_task-CTS_dms.npy", dms_c)
     return root, lab, roi
 
 
