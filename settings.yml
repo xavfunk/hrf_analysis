@@ -120,6 +120,8 @@ durationmaps:
   mosaic_slices: 14                 # group mosaic of per-participant difference maps: axial slices per row ...
   mosaic_z_max_mm: 35               # ... from the bottom of the data up to this world z (mm): occipital cortex
   mosaic_crop_percentiles: [5, 95]  # x/y crop to this percentile range of the data voxels (+ 8 voxels margin)
+  mosaic_limits: {}                 # colour range per parameter, e.g. {ExpN: 0.3, ExpA: 2, IsiRatio: [-0.5, 0.5]}
+                                    # (number: +-value; [vmin, vmax]; missing: +-98th percentile of |differences|)
   dose_contrasts: null              # [[a, b], ...] -> maps of a - b for n and A; null: every dose vs placebo, then
                                     # the remaining pairs (10 mg - placebo, 5 mg - placebo, 10 mg - 5 mg)
   plots: true

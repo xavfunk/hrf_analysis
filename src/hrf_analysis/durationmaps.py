@@ -458,6 +458,9 @@ def plot_contrast_mosaics(settings: dict, subs=None) -> list:
         allv = np.concatenate([np.asanyarray(img.dataobj)[np.isfinite(np.asanyarray(img.dataobj))]
                                for img in data.values()])
         lim = float(np.nanpercentile(np.abs(allv), 98)) if allv.size else 1.0
+        user = (c.get("mosaic_limits") or {}).get(param)          # number: +-value; [vmin, vmax]: explicit
+        vmin, vmax = (-lim, lim) if user is None else ((-float(user), float(user)) if np.isscalar(user)
+                                                       else (float(user[0]), float(user[1])))
         fig_w, row_h = 1.25 * n_sl + 2.2, 1.35
         fig = plt.figure(figsize=(fig_w, row_h * len(rows) + 0.9))
         H = row_h * len(rows) + 0.9
@@ -493,15 +496,15 @@ def plot_contrast_mosaics(settings: dict, subs=None) -> list:
                 bg = bg.slicer[sl] if bg is not None else None
             y0 = (H - 0.6 - row_h * (i + 1)) / H
             rect = [1.1 / fig_w, y0, (fig_w - 2.2) / fig_w, row_h / H * 0.95]
-            plotting.plot_stat_map(vol, bg_img=bg, display_mode="z", cut_coords=cuts, cmap="RdBu_r", vmin=-lim,
-                                   vmax=lim, symmetric_cbar=True, threshold=1e-9, colorbar=False, annotate=False,
+            plotting.plot_stat_map(vol, bg_img=bg, display_mode="z", cut_coords=cuts, cmap="RdBu_r", vmin=vmin,
+                                   vmax=vmax, symmetric_cbar=False, threshold=1e-9, colorbar=False, annotate=False,
                                    draw_cross=False, black_bg=True, dim=0, figure=fig, axes=rect)
             fig.text(0.1 / fig_w, y0 + row_h / H * 0.45, f"{s}\nn={int(ok.sum())}", fontsize=8, va="center",
                      color="w")
             fig.text(rect[0] + rect[2], y0 + 0.02 / H, f"z {cuts[0]:.0f}…{cuts[-1]:.0f} mm", fontsize=6,
                      ha="right", color="w")
         cax = fig.add_axes([(fig_w - 0.95) / fig_w, 0.3 / H, 0.15 / fig_w, (H - 1.2) / H])
-        cb = fig.colorbar(ScalarMappable(Normalize(-lim, lim), "RdBu_r"), cax=cax)
+        cb = fig.colorbar(ScalarMappable(Normalize(vmin, vmax), "RdBu_r"), cax=cax)
         cb.set_label(f"delta {PARAM_LABELS[param]}", color="w")
         cb.ax.tick_params(colors="w")
         a, b = contrast.split("Vs") if "Vs" in contrast else (contrast, "")
