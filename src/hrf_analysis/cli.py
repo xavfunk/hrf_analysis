@@ -67,7 +67,8 @@ def run_step(settings: dict, step: str, args) -> None:
     if step == "durationfigs":
         from .durationmaps import plot_contrast_mosaics
 
-        plot_contrast_mosaics(settings, args.sub)
+        subs = [s for s in (args.sub or []) if s != "all"] or None     # SLURM passes --sub all for single-task steps
+        plot_contrast_mosaics(settings, subs)
         return
     if step in PER_SUBJECT:
         subs = discover_subjects(settings, args.sub)
