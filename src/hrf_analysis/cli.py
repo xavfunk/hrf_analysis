@@ -17,7 +17,7 @@ log = logging.getLogger("hrf_analysis")
 
 PER_SUBJECT = ("masks", "summarize", "simcheck", "durationmaps")
 PER_SESSION = ("confounds", "fir", "glmsingle", "twostage")
-STEPS = PER_SUBJECT + PER_SESSION + ("group",)
+STEPS = PER_SUBJECT + PER_SESSION + ("group", "durationfigs")
 
 
 def _common(p: argparse.ArgumentParser):
@@ -63,6 +63,11 @@ def run_step(settings: dict, step: str, args) -> None:
         from .group import run_group
 
         run_group(settings)
+        return
+    if step == "durationfigs":
+        from .durationmaps import plot_contrast_mosaics
+
+        plot_contrast_mosaics(settings, args.sub)
         return
     if step in PER_SUBJECT:
         subs = discover_subjects(settings, args.sub)

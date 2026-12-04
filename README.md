@@ -105,3 +105,7 @@ targets live under `tasks.<task>` in `settings.yml`. Outputs share folders but c
   in `figures/sub-XX/…_durationmaps/`. Thresholds under `durationmaps` in `settings.yml`. On sub-19 the exponent
   maps reproduce across sessions (r ≈ 0.5–0.65); "tuned" voxels did not (overlap below chance), so treat tuning
   maps as exploratory until confirmed across sessions/subjects.
+- **Per-participant difference mosaics:** `pixi run hrf durationfigs --task CTS` (also at the end of `group`):
+  one figure per dose contrast x parameter (dExpN, dExpA, dIsiRatio) in `figures/group/durationmaps/`, one row
+  per participant, `durationmaps.mosaic_slices` axial slices up to world z = `mosaic_z_max_mm` (35 mm), cropped
+  to the occipital extent of each participant's data, shared colour scale.

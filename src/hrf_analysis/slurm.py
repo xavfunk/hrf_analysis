@@ -28,7 +28,7 @@ TEMPLATE = REPO_ROOT / "slurm" / "job.sh.tmpl"
 
 
 def _tasks(settings, step, args) -> list[str]:
-    if step == "group":
+    if step in ("group", "durationfigs"):
         return ["all"]          # single task; --sub is ignored by the group step
     if step in PER_SUBJECT:
         return discover_subjects(settings, args.sub)

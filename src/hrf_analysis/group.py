@@ -448,6 +448,10 @@ def run_group(settings: dict) -> None:
                     plot_duration_response(mt, t, settings, f"{pre}_duration_by-{label}.png",
                                            f"group (n={n_sub}) {task} {t}", by=label, order=cfg["order"])
     log.info("group figures for %d targets -> %s", len(targets), fig_dir)
+    if (settings["paths"]["output"] / "durationmaps").exists() and "durationmaps" in settings:
+        from .durationmaps import plot_contrast_mosaics
+
+        plot_contrast_mosaics(settings)
 
 
 # ---------------------------------------------------------------------------

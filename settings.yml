@@ -117,6 +117,9 @@ durationmaps:
   tuned_min_drop: 0.25              # ... and the tuning curve >= 25 % below its peak at both ends of the range ...
   min_cvr2: 0.03                    # ... and a responsive voxel (two-stage cvR2 above this; exploratory default)
   min_glmsingle_r2: 5.0             # responsive threshold (%) for GLMsingle sources
+  mosaic_slices: 14                 # group mosaic of per-participant difference maps: axial slices per row ...
+  mosaic_z_max_mm: 35               # ... from the bottom of the data up to this world z (mm): occipital cortex
+  mosaic_crop_percentiles: [5, 95]  # x/y crop to this percentile range of the data voxels (+ 8 voxels margin)
   dose_contrasts: null              # [[a, b], ...] -> maps of a - b for n and A; null: every dose vs placebo, then
                                     # the remaining pairs (10 mg - placebo, 5 mg - placebo, 10 mg - 5 mg)
   plots: true
@@ -226,5 +229,6 @@ slurm:
     twostage:  {time: "01:00:00", mem: 24G, cpus: 2}
     summarize: {time: "00:30:00", mem: 16G, cpus: 1}
     group:     {time: "00:30:00", mem: 8G,  cpus: 1}
+    durationfigs: {time: "00:30:00", mem: 8G, cpus: 1}
     simcheck:  {time: "01:00:00", mem: 16G, cpus: 1}
     durationmaps: {time: "01:00:00", mem: 24G, cpus: 1}

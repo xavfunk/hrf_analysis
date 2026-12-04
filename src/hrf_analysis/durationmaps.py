@@ -411,3 +411,108 @@ def _plot(settings, sub, ses, tag, res, mask, ref_img, bg_arr, single, d) -> Non
     fig.tight_layout()
     fig.savefig(fig_dir / f"{file_prefix(settings, sub)}_{ses}_desc-{tag}_hist.png", dpi=110)
     plt.close(fig)
+
+
+# ---------------------------------------------------------------------------
+# Group figure: per-participant difference maps, one row per participant
+# ---------------------------------------------------------------------------
+PARAM_LABELS = {"ExpN": "exponent n", "ExpA": "scale A", "IsiRatio": "isi_64 / dur_32 ratio"}
+
+
+def plot_contrast_mosaics(settings: dict, subs=None) -> list:
+    """For every dose contrast x parameter (dExpN, dExpA, dIsiRatio): one figure, one row per participant, axial
+    slices densely sampled from the bottom of the participant's difference map up to ``durationmaps.mosaic_z_max_mm``
+    (world z, mm). Shared symmetric colour scale per figure. Returns the written paths."""
+    import re
+
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.cm import ScalarMappable
+    from matplotlib.colors import Normalize
+    from nibabel.affines import apply_affine
+    from nilearn import plotting
+
+    from .config import discover_subjects, sub_label
+    from .masks import mean_epi
+
+    c = settings["durationmaps"]
+    tag = c.get("source", "twostage_fir").replace("_", "") + c.get("measure", "peak").capitalize()
+    n_sl, z_max = int(c.get("mosaic_slices", 14)), float(c.get("mosaic_z_max_mm", 35))
+    root = settings["paths"]["output"] / "durationmaps"
+    subs = [sub_label(s, settings) for s in subs] if subs else discover_subjects(settings, require_bold=False)
+    pat = re.compile(rf"_contrast-(\w+?)_desc-{tag}d(ExpN|ExpA|IsiRatio)\.nii\.gz$")
+    found = {}                                        # (contrast, param) -> {sub: path}
+    for s in subs:
+        for f in sorted((root / s).glob(f"{s}_*_contrast-*_desc-{tag}d*.nii.gz")):
+            m = pat.search(f.name)
+            if m:
+                found.setdefault((m.group(1), m.group(2)), {})[s] = f
+    fig_dir = out_dir(settings, "figures") / "group" / "durationmaps"
+    fig_dir.mkdir(parents=True, exist_ok=True)
+    written = []
+    for (contrast, param), paths in sorted(found.items()):
+        rows = [s for s in subs if s in paths]
+        data = {s: nib.load(paths[s]) for s in rows}
+        allv = np.concatenate([np.asanyarray(img.dataobj)[np.isfinite(np.asanyarray(img.dataobj))]
+                               for img in data.values()])
+        lim = float(np.nanpercentile(np.abs(allv), 98)) if allv.size else 1.0
+        fig_w, row_h = 1.25 * n_sl + 2.2, 1.35
+        fig = plt.figure(figsize=(fig_w, row_h * len(rows) + 0.9))
+        H = row_h * len(rows) + 0.9
+        for i, s in enumerate(rows):
+            img = data[s]
+            v = np.asanyarray(img.dataobj, dtype=np.float32)
+            ok = np.isfinite(v)
+            z = apply_affine(img.affine, np.argwhere(ok))[:, 2]
+            z_lo = float(np.percentile(z, 1)) if z.size else -20.0
+            z_hi = min(z_max, float(np.percentile(z, 99))) if z.size else z_max
+            cuts = list(np.linspace(z_lo, max(z_hi, z_lo + 1), n_sl))
+            sessions = sorted(p.name for p in (settings["paths"]["output"] / "masks" / s).glob("ses-*"))
+            try:
+                bg_arr = np.mean([mean_epi(settings, s, se) for se in sessions], 0)
+                bg = nib.Nifti1Image(bg_arr.astype(np.float32), img.affine)
+            except Exception:                                  # noqa: BLE001 - background is cosmetic
+                bg = None
+            vol = nib.Nifti1Image(np.where(ok, v, 0).astype(np.float32), img.affine)
+            # crop x/y to the data extent (+ margin) so the slices zoom into the occipital response
+            if ok.any():
+                ij = np.argwhere(ok)
+                mg = int(c.get("mosaic_margin_vox", 8))
+                # percentile range of the data positions (mosaic_crop_percentiles): scattered voxels elsewhere
+                # (frontal/parietal stragglers) don't widen the occipital view
+                plo, phi = c.get("mosaic_crop_percentiles", [5, 95])
+                lo_i = np.percentile(ij, plo, axis=0).astype(int)
+                hi_i = np.percentile(ij, phi, axis=0).astype(int)
+                # crop the voxel axes that map to world x (L/R) and y (A/P); keep the axis mapping to z (S/I) whole
+                codes = nib.aff2axcodes(img.affine)
+                sl = tuple(slice(None) if codes[ax] in ("S", "I") else
+                           slice(max(lo_i[ax] - mg, 0), hi_i[ax] + mg + 1) for ax in range(3))
+                vol = vol.slicer[sl]
+                bg = bg.slicer[sl] if bg is not None else None
+            y0 = (H - 0.6 - row_h * (i + 1)) / H
+            rect = [1.1 / fig_w, y0, (fig_w - 2.2) / fig_w, row_h / H * 0.95]
+            plotting.plot_stat_map(vol, bg_img=bg, display_mode="z", cut_coords=cuts, cmap="RdBu_r", vmin=-lim,
+                                   vmax=lim, symmetric_cbar=True, threshold=1e-9, colorbar=False, annotate=False,
+                                   draw_cross=False, black_bg=True, dim=0, figure=fig, axes=rect)
+            fig.text(0.1 / fig_w, y0 + row_h / H * 0.45, f"{s}\nn={int(ok.sum())}", fontsize=8, va="center",
+                     color="w")
+            fig.text(rect[0] + rect[2], y0 + 0.02 / H, f"z {cuts[0]:.0f}…{cuts[-1]:.0f} mm", fontsize=6,
+                     ha="right", color="w")
+        cax = fig.add_axes([(fig_w - 0.95) / fig_w, 0.3 / H, 0.15 / fig_w, (H - 1.2) / H])
+        cb = fig.colorbar(ScalarMappable(Normalize(-lim, lim), "RdBu_r"), cax=cax)
+        cb.set_label(f"delta {PARAM_LABELS[param]}", color="w")
+        cb.ax.tick_params(colors="w")
+        a, b = contrast.split("Vs") if "Vs" in contrast else (contrast, "")
+        fig.text(0.5, (H - 0.3) / H, f"{PARAM_LABELS[param]}: {a} - {b} per participant ({tag}; voxels responsive at "
+                 f"both doses; {n_sl} axial slices up to z={z_max:.0f} mm; shared colour scale)", ha="center",
+                 fontsize=10, color="w")
+        out = fig_dir / f"group_task-{settings['data']['task']}_contrast-{contrast}_desc-{tag}d{param}_mosaic.png"
+        fig.savefig(out, dpi=90, facecolor="k")
+        plt.close(fig)
+        written.append(out)
+        log.info("durationmaps mosaic %s d%s: %d participants -> %s", contrast, param, len(rows), out.name)
+    if not found:
+        log.warning("no durationmaps contrast maps found under %s (run durationmaps with dose labels first)", root)
+    return written
