@@ -98,3 +98,10 @@ targets live under `tasks.<task>` in `settings.yml`. Outputs share folders but c
   session's real residual noise (phase-randomised), and re-estimates n with FIR and both two-stage variants
   (`summary/sub-XX/…_desc-simcheck*.tsv`, `figures/sub-XX/…_simcheck.png`). Linear hemodynamics only: it bounds
   HRF-shape + noise effects, not non-linear vascular effects.
+- **Voxelwise duration maps:** `pixi run hrf durationmaps --task CTS` (also in the CTS pipeline after `twostage`).
+  Per session and on session-averaged amplitudes: power law (`ExpA`, `ExpN`, `ExpR2`), `IsiRatio`, log-Gaussian
+  duration tuning (`GaussMu` preferred duration in ms, `GaussSigma`, `GaussAmp`, `GaussR2`), model comparison
+  (`R2Gain`, `R2GainAdj`, `GaussDrop`) and `Tuned` / `Responsive` masks, in `<output>/durationmaps/`, with mosaics
+  in `figures/sub-XX/…_durationmaps/`. Thresholds under `durationmaps` in `settings.yml`. On sub-19 the exponent
+  maps reproduce across sessions (r ≈ 0.5–0.65); "tuned" voxels did not (overlap below chance), so treat tuning
+  maps as exploratory until confirmed across sessions/subjects.

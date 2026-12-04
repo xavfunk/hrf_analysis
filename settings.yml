@@ -101,6 +101,26 @@ simcheck:
   n_reps: 200
   seed: 0
 
+# Voxelwise duration maps (python -m hrf_analysis durationmaps --task CTS): power law A*d^n and log-Gaussian
+# duration tuning per voxel, per session and on session-averaged amplitudes
+durationmaps:
+  source: twostage_fir              # twostage_fir | twostage_glmsingle | glmsingle | glmsingle_joint
+  measure: peak                     # peak | auc (two-stage sources)
+  mu_range_ms: [4, 2100]            # grid for preferred duration: ~2 octaves beyond the tested 17-533 ms
+  n_mu: 41
+  sigma_range: [0.2, 3.0]           # tuning width, natural-log units
+  n_sigma: 20
+  n_range: [-1.0, 2.0]              # power-law exponent grid
+  n_n: 301
+  tuned_mu_ms: [30, 400]            # 'tuned' requires mu inside this range ...
+  tuned_min_r2_gain: 0.1            # ... and adjusted R2(Gaussian) - adjusted R2(power law) above this ...
+  tuned_min_drop: 0.25              # ... and the tuning curve >= 25 % below its peak at both ends of the range ...
+  min_cvr2: 0.03                    # ... and a responsive voxel (two-stage cvR2 above this; exploratory default)
+  min_glmsingle_r2: 5.0             # responsive threshold (%) for GLMsingle sources
+  dose_contrasts: null              # [[a, b], ...] -> maps of a - b for n and A; null: every dose vs placebo, then
+                                    # the remaining pairs (10 mg - placebo, 5 mg - placebo, 10 mg - 5 mg)
+  plots: true
+
 masks:
   method: python                    # python | freesurfer_cli (needs mri_binarize / mri_convert on PATH)
   erode: 3                          # erosion iterations of the WM+CSF mask (in FreeSurfer 1 mm space, as in prf_analysis)
@@ -207,3 +227,4 @@ slurm:
     summarize: {time: "00:30:00", mem: 16G, cpus: 1}
     group:     {time: "00:30:00", mem: 8G,  cpus: 1}
     simcheck:  {time: "01:00:00", mem: 16G, cpus: 1}
+    durationmaps: {time: "01:00:00", mem: 24G, cpus: 1}

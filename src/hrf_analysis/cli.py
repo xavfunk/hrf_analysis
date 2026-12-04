@@ -15,7 +15,7 @@ from .config import discover_sessions, discover_subjects, load_settings, ses_lab
 
 log = logging.getLogger("hrf_analysis")
 
-PER_SUBJECT = ("masks", "summarize", "simcheck")
+PER_SUBJECT = ("masks", "summarize", "simcheck", "durationmaps")
 PER_SESSION = ("confounds", "fir", "glmsingle", "twostage")
 STEPS = PER_SUBJECT + PER_SESSION + ("group",)
 
@@ -72,6 +72,10 @@ def run_step(settings: dict, step: str, args) -> None:
             log.info("=== %s %s ===", step, sub)
             if step == "masks":
                 masks.make_masks(settings, sub, overwrite=args.overwrite)
+            elif step == "durationmaps":
+                from .durationmaps import run_durationmaps
+
+                run_durationmaps(settings, sub)
             elif step == "simcheck":
                 from .simcheck import run_simcheck
 

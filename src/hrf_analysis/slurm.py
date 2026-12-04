@@ -125,7 +125,8 @@ def submit(settings: dict, args) -> None:
         # target task (CTS): also the joint GLMsingle fit and the two-stage fit. Both need the HRF task's outputs
         # (run the HRF pipeline first, or pass --after <HRF job id>)
         chain += [("glmsingle-joint", "glmsingle", "", ["fir"], joint.get("name", "HRFCTS")),
-                  ("twostage", "twostage", "", ["fir"], None)]
+                  ("twostage", "twostage", "", ["fir"], None),
+                  ("durationmaps", "durationmaps", "", ["twostage"], None)]
         before_summary += ["glmsingle-joint", "twostage"]
     chain += [("summarize", "summarize", "", before_summary, None), ("group", "group", "", ["summarize"], None)]
     for label, step, extra, deps, task_override in chain:

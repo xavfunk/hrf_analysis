@@ -21,6 +21,7 @@ STAGES = {
     "fir": "fir",
     "glmsingle": "glmsingle",
     "twostage": "twostage",
+    "durationmaps": "durationmaps",
     "summary": "summary",
     "figures": "figures",
 }

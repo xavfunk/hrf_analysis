@@ -1,0 +1,413 @@
+"""Voxelwise duration maps for CTS: power-law (compression) and log-Gaussian (duration tuning) fits.
+
+Per voxel, the response amplitude of the single-pulse conditions (dur_2 ... dur_64; ``isi_64`` and ``dur_0`` excluded
+from the fits) is taken from a fitted stream (``durationmaps.source``):
+
+- ``twostage_fir`` / ``twostage_glmsingle`` (default ``twostage_fir``): gain x unit response of the voxel's HRF;
+  ``measure: peak`` = gain x peak of the condition's predicted response, ``auc`` = gain x total duration;
+- ``glmsingle`` / ``glmsingle_joint``: per-condition mean amplitude (template fixed per voxel, so peak and AUC differ
+  only by a constant).
+
+Two models, both fitted by grid search with closed-form linear parameters (vectorised, no starting values):
+
+- power law R = A * d**n (d in s; least squares on the linear scale, any sign of R): maps of A, n, R2;
+- log-Gaussian R = baseline + amp * exp(-(ln d - ln mu)**2 / (2 sigma**2)), amp > 0: maps of mu (preferred
+  duration, ms), sigma (width, natural-log units), amp, baseline, R2.
+
+``R2Gain`` = R2(Gaussian) - R2(power law); ``R2GainAdj`` the same with adjusted R2 (4 vs 2 parameters); ``GaussDrop``
+= how far the tuning curve falls below its peak at the shortest/longest tested duration (smaller side). ``tuned`` =
+mu inside ``durationmaps.tuned_mu_ms`` (the grid reaches beyond the tested durations so monotonic voxels can put
+mu outside instead of piling up at the edge), R2GainAdj > ``tuned_min_r2_gain``, GaussDrop >= ``tuned_min_drop`` and
+a responsive voxel (two-stage cvR2 > ``min_cvr2``, or GLMsingle R2 > ``min_glmsingle_r2`` %). In-sample fits of 4 parameters to 6 points: interpret mu only where ``tuned``, and prefer
+the session-averaged maps (sessions differ in dose).
+
+Outputs: ``<output>/durationmaps/sub-XX/[ses-YY/]…_desc-<source><Measure><Map>.nii.gz`` (+ ``sesavg`` maps at subject
+level) and mosaics in ``figures/sub-XX/…_durationmaps/``.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+
+import nibabel as nib
+import numpy as np
+
+from . import io
+from .config import discover_sessions, file_prefix, out_dir, result_path, select_task
+
+log = logging.getLogger(__name__)
+MAPS = ("ExpA", "ExpN", "ExpR2", "IsiRatio", "GaussMu", "GaussSigma", "GaussAmp", "GaussBase", "GaussR2", "R2Gain",
+        "R2GainAdj", "GaussDrop", "Tuned", "Responsive")
+
+
+# ---------------------------------------------------------------------------
+# Grid fits (Y: (n_dur, V))
+# ---------------------------------------------------------------------------
+def fit_power_grid(d: np.ndarray, Y: np.ndarray, n_grid: np.ndarray) -> dict:
+    """y = A d**n: for each n, A = <y, g> / <g, g>; pick the n with the smallest SSE. Returns A, n, r2 (V,)."""
+    sst = ((Y - Y.mean(0)) ** 2).sum(0)
+    best = np.full(Y.shape[1], np.inf)
+    A_b, n_b = np.full(Y.shape[1], np.nan), np.full(Y.shape[1], np.nan)
+    for n in n_grid:
+        g = d ** n
+        A = g @ Y / (g @ g)
+        sse = ((Y - np.outer(g, A)) ** 2).sum(0)
+        better = sse < best
+        best[better], A_b[better], n_b[better] = sse[better], A[better], n
+    with np.errstate(divide="ignore", invalid="ignore"):
+        r2 = np.where(sst > 0, 1 - best / sst, np.nan)
+    return {"A": A_b, "n": n_b, "r2": r2, "sse": best}
+
+
+def fit_loggauss_grid(d: np.ndarray, Y: np.ndarray, mu_grid: np.ndarray, sigma_grid: np.ndarray) -> dict:
+    """y = b + a exp(-(ln d - ln mu)^2 / 2 sigma^2), a > 0, by grid over (mu, sigma) with closed-form (a, b)."""
+    ld = np.log(d)
+    sst = ((Y - Y.mean(0)) ** 2).sum(0)
+    V = Y.shape[1]
+    best = np.full(V, np.inf)
+    out = {k: np.full(V, np.nan) for k in ("mu", "sigma", "amp", "base")}
+    for mu in mu_grid:
+        for sg in sigma_grid:
+            g = np.exp(-(ld - np.log(mu)) ** 2 / (2 * sg ** 2))
+            G = np.column_stack([g, np.ones_like(g)])
+            if np.linalg.matrix_rank(G) < 2:
+                continue
+            P = np.linalg.pinv(G)                     # (2, n_dur)
+            coef = P @ Y                              # (2, V)
+            sse = ((Y - G @ coef) ** 2).sum(0)
+            ok = (coef[0] > 0) & (sse < best)
+            best[ok] = sse[ok]
+            out["mu"][ok], out["sigma"][ok], out["amp"][ok], out["base"][ok] = mu, sg, coef[0, ok], coef[1, ok]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        out["r2"] = np.where(np.isfinite(best) & (sst > 0), 1 - best / sst, np.nan)
+    return out
+
+
+def duration_fits(d: np.ndarray, Y: np.ndarray, isi: np.ndarray | None, ref32: np.ndarray | None, cfg: dict,
+                  chunk: int = 50000) -> dict:
+    """All maps for amplitudes Y (n_dur, V); isi / ref32: amplitude of isi_64 and dur_32 (V,) for the ratio."""
+    mu_grid = np.geomspace(*np.asarray(cfg.get("mu_range_ms", [4, 2100])) / 1000, int(cfg.get("n_mu", 41)))
+    sg_grid = np.linspace(*cfg.get("sigma_range", [0.2, 3.0]), int(cfg.get("n_sigma", 20)))
+    n_grid = np.linspace(*cfg.get("n_range", [-1.0, 2.0]), int(cfg.get("n_n", 301)))
+    V = Y.shape[1]
+    res = {k: np.full(V, np.nan, np.float32) for k in MAPS}
+    for i in range(0, V, chunk):
+        sl = slice(i, i + chunk)
+        y = Y[:, sl]
+        pw = fit_power_grid(d, y, n_grid)
+        ga = fit_loggauss_grid(d, y, mu_grid, sg_grid)
+        res["ExpA"][sl], res["ExpN"][sl], res["ExpR2"][sl] = pw["A"], pw["n"], pw["r2"]
+        res["GaussMu"][sl], res["GaussSigma"][sl] = ga["mu"] * 1000, ga["sigma"]
+        res["GaussAmp"][sl], res["GaussBase"][sl], res["GaussR2"][sl] = ga["amp"], ga["base"], ga["r2"]
+    res["R2Gain"] = res["GaussR2"] - res["ExpR2"]
+    # adjusted R2 (penalises the Gaussian's 4 parameters against the power law's 2; N = number of durations)
+    N = len(d)
+    adj = lambda r2, k: 1 - (1 - r2) * (N - 1) / max(N - k, 1)
+    res["R2GainAdj"] = (adj(res["GaussR2"], 4) - adj(res["ExpR2"], 2)).astype(np.float32)
+    # fall-off of the tuning curve from its peak at the shortest and longest tested duration (the smaller of the two)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        lmu, sg = np.log(res["GaussMu"] / 1000), res["GaussSigma"]
+        g_lo = np.exp(-(np.log(d.min()) - lmu) ** 2 / (2 * sg ** 2))
+        g_hi = np.exp(-(np.log(d.max()) - lmu) ** 2 / (2 * sg ** 2))
+        res["GaussDrop"] = (1 - np.maximum(g_lo, g_hi)).astype(np.float32)
+    if isi is not None and ref32 is not None:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            res["IsiRatio"] = np.where(ref32 > 0, isi / ref32, np.nan).astype(np.float32)
+    return res
+
+
+def tuned_mask(res: dict, responsive: np.ndarray, cfg: dict) -> np.ndarray:
+    """mu inside the tested range, adjusted-R2 gain over the power law, a real fall-off on both sides, responsive."""
+    lo, hi = cfg.get("tuned_mu_ms", [30, 400])
+    with np.errstate(invalid="ignore"):
+        return (responsive & (res["GaussMu"] >= lo) & (res["GaussMu"] <= hi) & (res["GaussAmp"] > 0)
+                & (res["R2GainAdj"] > cfg.get("tuned_min_r2_gain", 0.1))
+                & (res["GaussDrop"] >= cfg.get("tuned_min_drop", 0.25)))
+
+
+# ---------------------------------------------------------------------------
+# Amplitudes from a stream
+# ---------------------------------------------------------------------------
+def _load(path) -> np.ndarray:
+    return np.asanyarray(nib.load(path).dataobj, dtype=np.float32)
+
+
+def amplitudes(settings: dict, sub, ses, source: str, measure: str):
+    """(single-pulse names, durations (s), amplitudes (n_single, X, Y, Z), isi amplitude, dur_32 amplitude,
+    responsive mask, reference image)."""
+    from .twostage import pulse_response
+
+    c = settings["durationmaps"]
+    conds = settings["data"]["conditions"]
+    single = [k for k, p in conds.items() if len(p) == 1]
+    multi = [k for k, p in conds.items() if len(p) > 1]
+    dur = {k: float(sum(x[1] for x in p)) for k, p in conds.items()}
+    if source.startswith("twostage_"):
+        src = source.removeprefix("twostage_")
+        meta = json.loads(result_path(settings, "twostage", sub, ses, src, "json", create=False).read_text())
+        names = meta["conditions"]
+        p = result_path(settings, "twostage", sub, ses, f"{src}betas", create=False)
+        img = nib.load(p)
+        betas = np.asanyarray(img.dataobj, dtype=np.float32)
+        hid = _load(result_path(settings, "twostage", sub, ses, f"{src}hrfid", create=False)).astype(int) - 1
+        cvr2 = _load(result_path(settings, "twostage", sub, ses, f"{src}cvr2", create=False))
+        responsive = np.nan_to_num(cvr2, nan=-1) > c.get("min_cvr2", 0.03)
+        if measure == "auc":
+            scale = {k: np.full(hid.shape, dur[k], np.float32) for k in names}
+        elif measure == "peak":
+            bank = np.load(result_path(settings, "twostage", sub, ses, f"{src}hrfbank", "npy", create=False))
+            scale = {}
+            for k in names:
+                pk = np.array([pulse_response(bank[g], meta["pulses"][k], meta["dt"]).max() for g in range(len(bank))])
+                scale[k] = np.where(hid >= 0, pk[np.clip(hid, 0, None)], np.nan).astype(np.float32)
+        else:
+            raise ValueError(f"durationmaps.measure must be peak or auc, got {measure!r}")
+        amp = {k: betas[..., names.index(k)] * scale[k] for k in names}
+    elif source in ("glmsingle", "glmsingle_joint"):
+        gs = select_task(settings, (settings.get("joint") or {}).get("name", "HRFCTS")) if source == "glmsingle_joint" \
+            else settings
+        meta = json.loads(result_path(gs, "glmsingle", sub, ses, "glmsingle", "json", create=False).read_text())
+        names = meta["conditions"]
+        p = result_path(gs, "glmsingle", sub, ses, "condbetas", create=False)
+        img = nib.load(p)
+        cb = np.asanyarray(img.dataobj, dtype=np.float32)
+        r2 = _load(result_path(gs, "glmsingle", sub, ses, "r2", create=False))
+        responsive = np.nan_to_num(r2, nan=0) > c.get("min_glmsingle_r2", 5.0)
+        amp = {k: cb[..., names.index(k)] for k in names}
+    else:
+        raise ValueError(f"unknown durationmaps.source {source!r}")
+    single = sorted([k for k in single if k in amp], key=dur.get)
+    Y = np.stack([amp[k] for k in single])
+    isi = ref = None
+    if multi and multi[0] in amp:
+        same = [k for k in single if abs(dur[k] - dur[multi[0]]) < 1e-3]
+        if same:
+            isi, ref = amp[multi[0]], amp[same[0]]
+    ref_img = nib.Nifti1Image(np.zeros(img.shape[:3], np.uint8), img.affine)
+    return single, np.array([dur[k] for k in single]), Y, isi, ref, responsive, ref_img
+
+
+# ---------------------------------------------------------------------------
+# Runner
+# ---------------------------------------------------------------------------
+def _save_maps(res: dict, mask: np.ndarray, ref_img, path_for) -> None:
+    for k, v in res.items():
+        io.save_nifti(np.asarray(v)[mask] if np.asarray(v).shape == mask.shape else v, mask, ref_img, path_for(k),
+                      fill=np.nan if k not in ("Tuned", "Responsive") else 0)
+
+
+def run_durationmaps(settings: dict, sub, overwrite: bool = False) -> None:
+    import warnings
+
+    warnings.filterwarnings("ignore", "Mean of empty slice", RuntimeWarning)   # voxels without data in a session
+    c = settings["durationmaps"]
+    source, measure = c.get("source", "twostage_fir"), c.get("measure", "peak")
+    tag = source.replace("_", "") + measure.capitalize()
+    sessions = [s for _, s in discover_sessions(settings, [sub])]
+    stack, resp_stack, ref_img, bg, ses_used = [], [], None, [], []
+    for ses in sessions:
+        try:
+            single, d, Y, isi, ref32, responsive, ref_img = amplitudes(settings, sub, ses, source, measure)
+        except FileNotFoundError as e:
+            log.warning("%s %s: durationmaps input missing (%s), skipped", sub, ses, e)
+            continue
+        mask = np.isfinite(Y).all(0) & (np.abs(Y).sum(0) > 0)
+        res = duration_fits(d, Y[:, mask], None if isi is None else isi[mask], None if ref32 is None else ref32[mask], c)
+        res["Responsive"] = responsive[mask].astype(np.float32)
+        res["Tuned"] = tuned_mask(res, responsive[mask], c).astype(np.float32)
+        _save_maps(res, mask, ref_img, lambda k, s=ses: result_path(settings, "durationmaps", sub, s, f"{tag}{k}"))
+        log.info("%s %s durationmaps (%s, %s): %d voxels, %d responsive, %d tuned (mu %s ms); median n %.2f in "
+                 "responsive voxels", sub, ses, source, measure, int(mask.sum()), int(res["Responsive"].sum()),
+                 int(res["Tuned"].sum()), c.get("tuned_mu_ms", [30, 400]),
+                 float(np.nanmedian(res["ExpN"][res["Responsive"] > 0])) if res["Responsive"].any() else np.nan)
+        full = np.full(Y.shape, np.nan, np.float32)
+        full[:, mask] = Y[:, mask]
+        stack.append((full, isi, ref32))
+        resp_stack.append(responsive)
+        ses_used.append(ses)
+        if c.get("plots", True):
+            from .masks import mean_epi
+
+            bg.append(mean_epi(settings, sub, ses))
+            _plot(settings, sub, ses, tag, res, mask, ref_img, bg[-1], single, d)
+    if len(stack) > 1:
+        # session-averaged amplitude curves (sessions differ in dose): more signal for the tuning fits
+        Ym = np.nanmean([s[0] for s in stack], 0)
+        isi_m = np.nanmean([s[1] for s in stack], 0) if all(s[1] is not None for s in stack) else None
+        ref_m = np.nanmean([s[2] for s in stack], 0) if all(s[2] is not None for s in stack) else None
+        resp_m = np.mean(resp_stack, 0) >= 0.5                                  # responsive in most sessions
+        mask = np.isfinite(Ym).all(0) & (np.abs(Ym).sum(0) > 0)
+        res = duration_fits(d, Ym[:, mask], None if isi_m is None else isi_m[mask],
+                            None if ref_m is None else ref_m[mask], c)
+        res["Responsive"] = resp_m[mask].astype(np.float32)
+        res["Tuned"] = tuned_mask(res, resp_m[mask], c).astype(np.float32)
+        d_out = out_dir(settings, "durationmaps", sub)
+        pre = file_prefix(settings, sub)
+        _save_maps(res, mask, ref_img, lambda k: d_out / f"{pre}_ses-avg_desc-{tag}{k}.nii.gz")
+        log.info("%s session average durationmaps: %d responsive, %d tuned", sub, int(res["Responsive"].sum()),
+                 int(res["Tuned"].sum()))
+        if c.get("plots", True) and bg:
+            _plot(settings, sub, "ses-avg", tag, res, mask, ref_img, np.mean(bg, 0), single, d)
+    if stack:
+        _dose_maps(settings, sub, tag, d, stack, resp_stack, ses_used, ref_img, np.mean(bg, 0) if bg else None)
+
+
+def _safe(label: str) -> str:
+    return "".join(ch for ch in str(label) if ch.isalnum())
+
+
+def _dose_maps(settings, sub, tag, d, stack, resp_stack, ses_used, ref_img, bg_arr) -> None:
+    """Per dose: power-law fit and isi_64 / dur_32 ratio on the dose's session-averaged amplitudes; difference maps
+    of n, A and the ratio between doses.
+
+    Contrasts: ``durationmaps.dose_contrasts`` ([[a, b], ...] -> a - b), default: every dose vs the reference, then
+    the remaining pairs in ``group.condition_order`` (10 mg - placebo, 5 mg - placebo, 10 mg - 5 mg). Differences are
+    computed where the voxel is responsive at both doses (responsive in most sessions of that dose).
+    """
+    from .config import sub_label
+    from .group import load_conditions
+
+    cond, cfg = load_conditions(settings)
+    if cond is None:
+        return
+    c = settings["durationmaps"]
+    lab = cfg["label"]
+    s_lab = sub_label(sub, settings)
+    dose_of = {}
+    for ses in ses_used:
+        hit = cond[(cond["sub"] == s_lab) & (cond["ses"] == ses)]
+        if len(hit):
+            dose_of[ses] = hit[lab].iloc[0]
+    levels = [lv for lv in cfg["order"] if lv in set(dose_of.values())]
+    if len(levels) < 2:
+        log.info("%s: fewer than two doses with data, no dose difference maps", s_lab)
+        return
+    n_grid = np.linspace(*c.get("n_range", [-1.0, 2.0]), int(c.get("n_n", 301)))
+    d_out = out_dir(settings, "durationmaps", sub)
+    pre = file_prefix(settings, sub)
+    fits, resp = {}, {}
+    for lev in levels:
+        idx = [k for k, ses in enumerate(ses_used) if dose_of.get(ses) == lev]
+        Ym = np.nanmean([stack[k][0] for k in idx], 0)
+        resp[lev] = np.mean([resp_stack[k] for k in idx], 0) >= 0.5
+        ok = np.isfinite(Ym).all(0) & (np.abs(Ym).sum(0) > 0)
+        A = np.full(ok.shape, np.nan, np.float32)
+        n = np.full(ok.shape, np.nan, np.float32)
+        Yv = Ym[:, ok]
+        for i in range(0, Yv.shape[1], 50000):
+            pw = fit_power_grid(d, Yv[:, i:i + 50000], n_grid)
+            sl = np.flatnonzero(ok)[i:i + 50000]
+            A.flat[sl], n.flat[sl] = pw["A"], pw["n"]
+        fits[lev] = {"ExpA": A, "ExpN": n}
+        # isi_64 / dur_32 on the dose's session-averaged amplitudes (same measure as the fits)
+        if all(stack[k][1] is not None and stack[k][2] is not None for k in idx):
+            isi_m = np.nanmean([stack[k][1] for k in idx], 0)
+            ref_m = np.nanmean([stack[k][2] for k in idx], 0)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                fits[lev]["IsiRatio"] = np.where(ref_m > 0, isi_m / ref_m, np.nan).astype(np.float32)
+        for k, v in fits[lev].items():
+            m = np.isfinite(v)
+            io.save_nifti(v[m], m, ref_img, d_out / f"{pre}_{lab}-{_safe(lev)}_desc-{tag}{k}.nii.gz", fill=np.nan)
+        log.info("%s %s: dose map from sessions %s; median n %.2f in responsive voxels", s_lab, lev,
+                 [ses_used[k] for k in idx], float(np.nanmedian(n[resp[lev]])) if resp[lev].any() else np.nan)
+    pairs = c.get("dose_contrasts")
+    if not pairs:
+        ref = cfg.get("reference")
+        pairs = [[lv, ref] for lv in levels if ref and lv != ref and ref in levels]
+        pairs += [[a, b] for i, b in enumerate(levels) for a in levels[i + 1:] if b != ref and [a, b] not in pairs]
+    for a, b in pairs:
+        if a not in fits or b not in fits:
+            continue
+        both = resp[a] & resp[b]
+        name = f"{_safe(a)}Vs{_safe(b)}"
+        for k in ("ExpN", "ExpA", "IsiRatio"):
+            if k not in fits[a] or k not in fits[b]:
+                continue
+            diff = fits[a][k] - fits[b][k]
+            m = both & np.isfinite(diff)
+            io.save_nifti(diff[m], m, ref_img, d_out / f"{pre}_contrast-{name}_desc-{tag}d{k}.nii.gz", fill=np.nan)
+            vals = diff[m]
+            log.info("%s %s - %s: d%s median %.3f (IQR %.3f to %.3f) in %d voxels responsive at both", s_lab, a, b,
+                     k, *(np.nanpercentile(vals, [50, 25, 75]) if vals.size else [np.nan] * 3), int(m.sum()))
+            if c.get("plots", True) and bg_arr is not None and vals.size:
+                _plot_diff(settings, sub, f"{a} - {b}", f"contrast-{name}_desc-{tag}d{k}", diff, m, ref_img, bg_arr,
+                           {"ExpN": "exponent n", "ExpA": "scale A", "IsiRatio": "isi_64 / dur_32 ratio"}[k])
+
+
+def _plot_diff(settings, sub, label, stem, diff, m, ref_img, bg_arr, what) -> None:
+    from nibabel.affines import apply_affine
+    from nilearn import plotting
+
+    fig_dir = out_dir(settings, "figures", sub) / f"{file_prefix(settings, sub)}_durationmaps"
+    fig_dir.mkdir(parents=True, exist_ok=True)
+    aff = ref_img.affine
+    zs = apply_affine(aff, np.argwhere(bg_arr > 0))[:, 2]
+    cuts = list(np.linspace(np.percentile(zs, 8), np.percentile(zs, 92), 12))
+    vol = np.zeros(m.shape, np.float32)
+    vol[m] = diff[m]
+    lim = float(np.nanpercentile(np.abs(diff[m]), 98)) or 1.0
+    disp = plotting.plot_stat_map(nib.Nifti1Image(vol, aff), bg_img=nib.Nifti1Image(bg_arr.astype(np.float32), aff),
+                                  display_mode="z", cut_coords=cuts, cmap="RdBu_r", vmin=-lim, vmax=lim,
+                                  symmetric_cbar=True, threshold=1e-9, draw_cross=False, black_bg=True, dim=0,
+                                  title=f"{sub} {what}: {label} (voxels responsive at both doses)")
+    disp.savefig(str(fig_dir / f"{file_prefix(settings, sub)}_{stem}.png"), dpi=100)
+    disp.close()
+
+
+def _plot(settings, sub, ses, tag, res, mask, ref_img, bg_arr, single, d) -> None:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from nibabel.affines import apply_affine
+    from nilearn import plotting
+
+    fig_dir = out_dir(settings, "figures", sub) / f"{file_prefix(settings, sub)}_durationmaps"
+    fig_dir.mkdir(parents=True, exist_ok=True)
+    aff = ref_img.affine
+    bg = nib.Nifti1Image(bg_arr.astype(np.float32), aff)
+    zs = apply_affine(aff, np.argwhere(bg_arr > 0))[:, 2]
+    cuts = list(np.linspace(np.percentile(zs, 8), np.percentile(zs, 92), 12))
+    resp = res["Responsive"] > 0
+    tuned = res["Tuned"] > 0
+
+    def vol(vals, sel):
+        out = np.zeros(mask.shape, np.float32)
+        v = np.where(sel, vals, 0)
+        out[mask] = np.nan_to_num(v)
+        return nib.Nifti1Image(out, aff)
+
+    specs = [("ExpN", resp, "exponent n (responsive voxels)", "viridis", 0, 1),
+             ("ExpA", resp, "scale A (responsive voxels)", "hot", None, None),
+             ("IsiRatio", resp, "isi_64 / dur_32 (responsive voxels)", "coolwarm", 0.5, 1.5),
+             ("R2GainAdj", resp, "adjusted R2 gain Gaussian - power law (responsive)", "RdBu_r", -0.5, 0.5),
+             ("GaussMu", tuned, f"preferred duration mu, ms (tuned voxels, n={int(tuned.sum())})", "plasma",
+              None, None),
+             ("GaussSigma", tuned, "tuning width sigma, log units (tuned voxels)", "viridis", None, None)]
+    for key, sel, title, cmap, vmin, vmax in specs:
+        vals = res[key]
+        if not np.any(sel & np.isfinite(vals)):
+            continue
+        if vmin is None:
+            vmin, vmax = np.nanpercentile(vals[sel], [2, 98])
+        thr = 1e-6 if key not in ("R2Gain", "R2GainAdj") else 0.0
+        disp = plotting.plot_stat_map(vol(vals, sel), bg_img=bg, display_mode="z", cut_coords=cuts, cmap=cmap,
+                                      vmin=vmin, vmax=vmax, symmetric_cbar=False, threshold=thr, draw_cross=False,
+                                      black_bg=True, dim=0, title=f"{sub} {ses} {title}")
+        disp.savefig(str(fig_dir / f"{file_prefix(settings, sub)}_{ses}_desc-{tag}{key}.png"), dpi=100)
+        disp.close()
+    fig, axes = plt.subplots(1, 3, figsize=(13, 3.5))
+    if tuned.any():
+        axes[0].hist(res["GaussMu"][tuned], bins=np.geomspace(10, 1000, 25), color="0.3")
+        axes[0].set_xscale("log")
+    axes[0].set(title=f"preferred duration, tuned voxels (n={int(tuned.sum())})", xlabel="mu (ms)")
+    axes[1].hist(res["ExpN"][resp], bins=40, color="0.3")
+    axes[1].set(title=f"exponent n, responsive voxels (n={int(resp.sum())})", xlabel="n")
+    axes[2].hist(res["R2GainAdj"][resp], bins=40, color="0.3")
+    axes[2].axvline(settings["durationmaps"].get("tuned_min_r2_gain", 0.1), color="r", lw=1)
+    axes[2].set(title="adjusted R2 gain Gaussian - power law (responsive)", xlabel="delta adjusted R2")
+    fig.suptitle(f"{sub} {ses} durationmaps ({tag}; durations {', '.join(f'{1000 * x:.0f}' for x in d)} ms)")
+    fig.tight_layout()
+    fig.savefig(fig_dir / f"{file_prefix(settings, sub)}_{ses}_desc-{tag}_hist.png", dpi=110)
+    plt.close(fig)
