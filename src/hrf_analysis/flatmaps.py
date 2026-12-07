@@ -236,7 +236,11 @@ def render(settings: dict, sub) -> list:
     if sub not in cortex.db.subjects:
         log.warning("%s not in the pycortex database %s: no flatmaps (skipped)", sub, cortex.db.filestore)
         return []
-    xfm = ensure_transform(cortex, settings, sub)
+    try:
+        xfm = ensure_transform(cortex, settings, sub)
+    except FileNotFoundError as e:
+        log.warning("%s: no flatmaps (skipped): %s", sub, e)
+        return []
     c = settings["flatmaps"]
     overlay = Path(cortex.db.filestore) / sub / "overlays.svg"
     to_overlay = bool(c.get("add_to_overlays", False))
@@ -315,6 +319,13 @@ def render_group(settings: dict, subs=None) -> list:
     g = c.get("group") or {}
     subs = [sub_label(s, settings) for s in subs] if subs else discover_subjects(settings, None, require_bold=False)
     subs = [s for s in subs if s in cortex.db.subjects]
+    xfms = {}
+    for s in subs:
+        try:
+            xfms[s] = ensure_transform(cortex, settings, s)
+        except FileNotFoundError as e:
+            log.warning("group flatmaps: %s left out: %s", s, e)
+    subs = [s for s in subs if s in xfms]
     if not subs:
         log.warning("group flatmaps: no subjects in the pycortex database %s", cortex.db.filestore)
         return []
@@ -331,14 +342,19 @@ def render_group(settings: dict, subs=None) -> list:
             continue
         # pass 1: data, pass 2: shared limits per column, then render tiles
         prepared = {(s, m): prepare_map(settings, s, *maps[m], name=m) for s in subs for m in cols}
+        rows = [s for s in subs if any(prepared[(s, m)] is not None for m in cols)]
+        for s in set(subs) - set(rows):
+            log.warning("group flatmaps %s: %s has none of the maps, left out", figspec["name"], s)
+        if not rows:
+            continue
         limits = {}      # shared by all columns from the same maps entry (e.g. all doses of n, all contrasts of dA)
         for m in cols:
             same = [mm for mm in cols if maps[mm][0] is maps[m][0]]
             vals = [d[sh] for (s, mm), r in prepared.items() if mm in same and r is not None for d, sh in [r]]
             limits[m] = color_limits(maps[m][0], np.concatenate(vals)) if vals else (0.0, 1.0)
         tiles = {}
-        for s in subs:
-            xfm = ensure_transform(cortex, settings, s)
+        for s in rows:
+            xfm = xfms[s]
             for m in cols:
                 r = prepared[(s, m)]
                 if r is None:
@@ -349,12 +365,12 @@ def render_group(settings: dict, subs=None) -> list:
                 plt.close(fig)
         h, w = next(iter(tiles.values())).shape[:2] if tiles else (tile_h, 2 * tile_h)
         cw, ch = float(g.get("tile_width_in", 2.6)), float(g.get("tile_width_in", 2.6)) * h / w
-        fig, axes = plt.subplots(len(subs) + 1, len(cols), squeeze=False,
-                                 figsize=(cw * len(cols) + 0.8, ch * len(subs) + 1.4),
-                                 gridspec_kw={"height_ratios": [1] * len(subs) + [0.12], "wspace": 0.03,
+        fig, axes = plt.subplots(len(rows) + 1, len(cols), squeeze=False,
+                                 figsize=(cw * len(cols) + 0.8, ch * len(rows) + 1.4),
+                                 gridspec_kw={"height_ratios": [1] * len(rows) + [0.12], "wspace": 0.03,
                                               "hspace": 0.04})
         for j, m in enumerate(cols):
-            for i, s in enumerate(subs):
+            for i, s in enumerate(rows):
                 ax = axes[i, j]
                 ax.set_xticks([]), ax.set_yticks([])
                 for sp in ax.spines.values():
@@ -380,12 +396,12 @@ def render_group(settings: dict, subs=None) -> list:
         title = figspec.get("title", figspec["name"])
         fig_h = fig.get_size_inches()[1]
         fig.subplots_adjust(top=1 - 0.85 / fig_h)          # fixed room (inches) for up to 3-line column titles
-        fig.suptitle(f"{title}  (n = {len(subs)})", fontsize=12, y=1 - 0.05 / fig_h, va="top")
+        fig.suptitle(f"{title}  (n = {len(rows)})", fontsize=12, y=1 - 0.05 / fig_h, va="top")
         out = out_root / f"group_flatmaps_{re.sub(r'[^A-Za-z0-9_]+', '', figspec['name'])}.png"
         fig.savefig(out, dpi=int(g.get("dpi", 150)), facecolor="white", bbox_inches="tight")
         plt.close(fig)
         written.append(out)
-        log.info("group flatmaps: %s (%d subjects x %d maps) -> %s", figspec["name"], len(subs), len(cols), out)
+        log.info("group flatmaps: %s (%d subjects x %d maps) -> %s", figspec["name"], len(rows), len(cols), out)
     return written
 
 

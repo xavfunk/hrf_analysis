@@ -78,7 +78,7 @@ def write_job(settings, step, args, extra: str = "", label: str | None = None, t
         if e:
             cli_args.append(e)
     script = TEMPLATE.read_text().format(
-        step=step, pixi_env=" -e viz" if step in ("flatmaps", "flatmapsgroup") else "",
+        step=step, pixi_env=" -e viz" if step in VIZ_STEPS else "",
         jobname=f"{label}-{settings['data']['task']}", time=res["time"], mem=res["mem"], cpus=res["cpus"], last=len(tasks) - 1, logdir=logdir,
         sbatch_extra="\n".join(sbatch_extra), extra_lines="\n".join(sl.get("extra_lines") or []),
         taskfile=taskfile, repo=REPO_ROOT, settings=settings["_source"], args=" ".join(cli_args))
@@ -105,7 +105,26 @@ def sbatch(job: Path, after: str | None, dry_run: bool) -> str | None:
     return job_id
 
 
+VIZ_STEPS = ("flatmaps", "flatmapsgroup")
+
+
+def ensure_env(env: str, dry_run: bool) -> None:
+    """Install the pixi environment once on the submit node: otherwise every array task installs it in parallel
+    into the same .pixi/envs/<env> and the installs collide."""
+    cmd = ["pixi", "install", "--manifest-path", str(REPO_ROOT / "pixi.toml"), "-e", env]
+    if dry_run:
+        print("DRY RUN:", " ".join(cmd))
+        return
+    print(f"making sure the pixi environment '{env}' is installed ...")
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise SystemExit(f"pixi install -e {env} failed (exit {res.returncode}):\n{res.stderr.strip()}\n"
+                         f"fix it on this node (e.g. rm -rf .pixi/envs/{env}; pixi install -e {env}) and resubmit")
+
+
 def submit(settings: dict, args) -> None:
+    steps = ["pipeline"] if args.what == "pipeline" else [args.what]
+    ensure_env("viz" if any(s in VIZ_STEPS for s in steps) else "default", args.dry_run)
     if args.what != "pipeline":
         job, n = write_job(settings, args.what, args)
         print(f"{job} ({n} tasks)")
