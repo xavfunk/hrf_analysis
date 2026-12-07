@@ -13,6 +13,7 @@ paths:
   #rois: ${derivatives}/rois                                                       # ROI masks (provided later)
   rois: ${derivatives}/anat-7T                                                       # fiducial masks as ROI
   output: ${derivatives}/hrf_analysis
+  pycortex: ${derivatives}/pycortex/db                                             # pycortex filestore (flatmaps)
   logs: ${output}/logs
 
 data:
@@ -91,6 +92,8 @@ twostage:
   sources: [glmsingle, fir]
   dt: 0.05                         # s, resolution of the convolution
   fir_fit_r2_min: 0.0              # voxels whose double-gamma fit to the FIR is worse fall back to the ROI/brain median HRF
+  r2mask_metric: cvr2              # twostager2masks step: cvr2 (cross-validated) | r2 (in-sample)
+  r2mask_thr: 0.02                 # ... masks of voxels with the metric above this (fraction)
 
 # Simulation check (python -m hrf_analysis simcheck --task CTS): identical neural compression in every session,
 # each session's own measured HRF vs one common HRF -> how far can HRF shape + noise move the exponent n?
@@ -126,6 +129,86 @@ durationmaps:
                                     # the remaining pairs (10 mg - placebo, 5 mg - placebo, 10 mg - 5 mg)
   plots: true
 
+# Flatmaps with pycortex (pixi run -e viz hrf flatmaps --sub XX). file: relative to paths.output; {ses} files are
+# averaged over sessions of 'task'; {contrast} expands over 'contrasts'; mask: {file, thr}; vmin/vmax null = auto.
+flatmaps:
+  transform: hrf_bold               # created in <pycortex db>/<sub>/transforms on first use
+  sampler: nearest
+  height: 1024
+  curvature_brightness: 0.62
+  curvature_contrast: 0.28
+  add_to_overlays: false            # true: also add each map as an image layer (img_<name>) to the subject's overlays.svg
+  overlay_replace: false            # true: replace existing img_<name> layers (false: skip them)
+  group:                            # group figures (step flatmapsgroup): rows = subjects, columns = maps (by name,
+                                    # as expanded in maps below); colour limits shared per column
+    tile_height: 1024               # flatmap render height per tile (px)
+    tile_width_in: 5.0              # printed width per tile (inches)
+    dpi: 250
+    figures:
+      - name: CTS_doses
+        title: "CTS power law A*d^n per dose (two-stage, peak)"
+        maps: ["CTS two-stage cvR2", "CTS power-law R2 placebo", "CTS power-law R2 5 mg", "CTS power-law R2 10 mg", "CTS exponent n placebo", "CTS exponent n 5 mg", "CTS exponent n 10 mg", "CTS scale A placebo", "CTS scale A 5 mg", "CTS scale A 10 mg", "CTS isi_64 over dur_32 placebo", "CTS isi_64 over dur_32 5 mg", "CTS isi_64 over dur_32 10 mg"]
+      - name: CTS_differences
+        title: "CTS power law A*d^n, dose differences (two-stage, peak)"
+        maps: ["CTS two-stage cvR2", "CTS power-law R2", "CTS delta n 10 mg - placebo", "CTS delta n 5 mg - placebo", "CTS delta n 10 mg - 5 mg", "CTS delta A 10 mg - placebo", "CTS delta A 5 mg - placebo", "CTS delta A 10 mg - 5 mg", "CTS delta isi ratio 10 mg - placebo", "CTS delta isi ratio 5 mg - placebo", "CTS delta isi ratio 10 mg - 5 mg"]
+      - name: HRF_doses
+        title: "HRF task (FIR) per dose"
+        maps: ["HRF FIR cvR2", "HRF time to peak (s) placebo", "HRF time to peak (s) 5 mg", "HRF time to peak (s) 10 mg", "HRF FWHM (s) placebo", "HRF FWHM (s) 5 mg", "HRF FWHM (s) 10 mg", "HRF peak placebo", "HRF peak 5 mg", "HRF peak 10 mg", "HRF undershoot placebo", "HRF undershoot 5 mg", "HRF undershoot 10 mg"]
+      - name: HRF_differences
+        title: "HRF task (FIR), dose differences"
+        maps: ["HRF FIR cvR2", "HRF delta time to peak 10 mg - placebo", "HRF delta time to peak 5 mg - placebo", "HRF delta time to peak 10 mg - 5 mg", "HRF delta FWHM 10 mg - placebo", "HRF delta FWHM 5 mg - placebo", "HRF delta FWHM 10 mg - 5 mg", "HRF delta peak 10 mg - placebo", "HRF delta peak 5 mg - placebo", "HRF delta peak 10 mg - 5 mg", "HRF delta undershoot 10 mg - placebo", "HRF delta undershoot 5 mg - placebo", "HRF delta undershoot 10 mg - 5 mg"]
+      - name: DurationPreference_doses
+        title: "CTS duration preference per dose (log-Gaussian fit)"
+        maps: ["CTS two-stage cvR2", "CTS R2 log-Gaussian minus power law placebo", "CTS R2 log-Gaussian minus power law 5 mg", "CTS R2 log-Gaussian minus power law 10 mg", "CTS preferred duration log10 ms placebo", "CTS preferred duration log10 ms 5 mg", "CTS preferred duration log10 ms 10 mg", "CTS tuning width sigma placebo", "CTS tuning width sigma 5 mg", "CTS tuning width sigma 10 mg"]
+      - name: DurationPreference_differences
+        title: "CTS duration preference, dose differences (log-Gaussian fit)"
+        maps: ["CTS two-stage cvR2", "CTS R2 log-Gaussian minus power law", "CTS delta preferred duration log10 ms 10 mg - placebo", "CTS delta preferred duration log10 ms 5 mg - placebo", "CTS delta preferred duration log10 ms 10 mg - 5 mg", "CTS delta tuning width sigma 10 mg - placebo", "CTS delta tuning width sigma 5 mg - placebo", "CTS delta tuning width sigma 10 mg - 5 mg"]
+  # Keys: file / mask.file relative to paths.output; {ses} = averaged over sessions (of a dose when {dose}/doses given);
+  #   doses: one map per dose; dose_contrasts: [[a, b], ...] one map of (dose a) - (dose b) per pair ({dose_contrast} in name);
+  #   mask.ignore_dose: true = mask averaged over ALL sessions (joint selection across doses / contrasts).
+  # Joint selections: CTS maps = session-average CTS two-stage (FIR-HRF) cvR2 >= 0.025;
+  #                   HRF dose differences = session-average HRF FIR cvR2 >= 0.025.
+  maps:
+    - {name: "HRF FIR cvR2", task: HRF, file: "fir/{sub}/{ses}/{sub}_{ses}_task-HRF_desc-cvr2.nii.gz", threshold: 0.05, cmap: hot, vmin: 0.05, vmax: 0.4}
+    - {name: "HRF time to peak (s)", task: HRF, file: "summary/{sub}/{ses}/{sub}_{ses}_task-HRF_stream-fir_target-brain_vox_stat-timetopeak.nii.gz", mask: {file: "fir/{sub}/{ses}/{sub}_{ses}_task-HRF_desc-cvr2.nii.gz", thr: 0.05}, cmap: viridis, vmin: 3.5, vmax: 6.5}
+    - {name: "HRF FWHM (s)", task: HRF, file: "summary/{sub}/{ses}/{sub}_{ses}_task-HRF_stream-fir_target-brain_vox_stat-fwhm.nii.gz", mask: {file: "fir/{sub}/{ses}/{sub}_{ses}_task-HRF_desc-cvr2.nii.gz", thr: 0.05}, cmap: viridis, vmin: 3.0, vmax: 6.0}
+    # HRF FIR parameters, dose differences (each dose = mean over its sessions), joint HRF cvR2 mask
+    # HRF FIR parameters per dose (mean over that dose's sessions), joint HRF cvR2 mask
+    - {name: "HRF time to peak (s) {dose}", task: HRF, file: "summary/{sub}/{ses}/{sub}_{ses}_task-HRF_stream-fir_target-brain_vox_stat-timetopeak.nii.gz", doses: [placebo, 5 mg, 10 mg], mask: {file: "fir/{sub}/{ses}/{sub}_{ses}_task-HRF_desc-cvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: viridis, vmin: 3.5, vmax: 6.5}
+    - {name: "HRF FWHM (s) {dose}", task: HRF, file: "summary/{sub}/{ses}/{sub}_{ses}_task-HRF_stream-fir_target-brain_vox_stat-fwhm.nii.gz", doses: [placebo, 5 mg, 10 mg], mask: {file: "fir/{sub}/{ses}/{sub}_{ses}_task-HRF_desc-cvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: viridis, vmin: 3.0, vmax: 6.0}
+    - {name: "HRF peak {dose}", task: HRF, file: "summary/{sub}/{ses}/{sub}_{ses}_task-HRF_stream-fir_target-brain_vox_stat-peak.nii.gz", doses: [placebo, 5 mg, 10 mg], mask: {file: "fir/{sub}/{ses}/{sub}_{ses}_task-HRF_desc-cvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: hot, vmin: null, vmax: null}
+    - {name: "HRF undershoot {dose}", task: HRF, file: "summary/{sub}/{ses}/{sub}_{ses}_task-HRF_stream-fir_target-brain_vox_stat-undershoot.nii.gz", doses: [placebo, 5 mg, 10 mg], mask: {file: "fir/{sub}/{ses}/{sub}_{ses}_task-HRF_desc-cvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: viridis, vmin: null, vmax: null}
+    - {name: "HRF delta time to peak {dose_contrast}", task: HRF, file: "summary/{sub}/{ses}/{sub}_{ses}_task-HRF_stream-fir_target-brain_vox_stat-timetopeak.nii.gz", dose_contrasts: [[10 mg, placebo], [5 mg, placebo], [10 mg, 5 mg]], mask: {file: "fir/{sub}/{ses}/{sub}_{ses}_task-HRF_desc-cvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: RdBu_r, vmin: -1.0, vmax: 1.0}
+    - {name: "HRF delta FWHM {dose_contrast}", task: HRF, file: "summary/{sub}/{ses}/{sub}_{ses}_task-HRF_stream-fir_target-brain_vox_stat-fwhm.nii.gz", dose_contrasts: [[10 mg, placebo], [5 mg, placebo], [10 mg, 5 mg]], mask: {file: "fir/{sub}/{ses}/{sub}_{ses}_task-HRF_desc-cvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: RdBu_r, vmin: -1.0, vmax: 1.0}
+    - {name: "HRF delta peak {dose_contrast}", task: HRF, file: "summary/{sub}/{ses}/{sub}_{ses}_task-HRF_stream-fir_target-brain_vox_stat-peak.nii.gz", dose_contrasts: [[10 mg, placebo], [5 mg, placebo], [10 mg, 5 mg]], mask: {file: "fir/{sub}/{ses}/{sub}_{ses}_task-HRF_desc-cvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: RdBu_r, vmin: null, vmax: null}
+    - {name: "HRF delta undershoot {dose_contrast}", task: HRF, file: "summary/{sub}/{ses}/{sub}_{ses}_task-HRF_stream-fir_target-brain_vox_stat-undershoot.nii.gz", dose_contrasts: [[10 mg, placebo], [5 mg, placebo], [10 mg, 5 mg]], mask: {file: "fir/{sub}/{ses}/{sub}_{ses}_task-HRF_desc-cvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: RdBu_r, vmin: null, vmax: null}
+    - {name: "CTS two-stage cvR2", task: CTS, file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", threshold: 0.025, cmap: hot, vmin: 0.025, vmax: 0.35}
+    - {name: "CTS two-stage cvR2 {dose}", task: CTS, file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", doses: [placebo, 5 mg, 10 mg], threshold: 0.025, cmap: hot, vmin: 0.025, vmax: 0.35}
+    # duration-curve parameters: all with the joint CTS mask
+    - {name: "CTS exponent n", task: CTS, file: "durationmaps/{sub}/{sub}_task-CTS_ses-avg_desc-twostagefirPeakExpN.nii.gz", mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: viridis, vmin: 0.0, vmax: 0.6}
+    - {name: "CTS scale A", task: CTS, file: "durationmaps/{sub}/{sub}_task-CTS_ses-avg_desc-twostagefirPeakExpA.nii.gz", mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: hot, vmin: 0.0, vmax: 8.0}
+    - {name: "CTS isi_64 over dur_32", task: CTS, file: "durationmaps/{sub}/{sub}_task-CTS_ses-avg_desc-twostagefirPeakIsiRatio.nii.gz", mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: coolwarm, vmin: 0.5, vmax: 1.5}
+    - {name: "CTS exponent n {dose}", task: CTS, file: "durationmaps/{sub}/{sub}_task-CTS_dose-{dose}_desc-twostagefirPeakExpN.nii.gz", doses: [placebo, 5 mg, 10 mg], mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: viridis, vmin: 0.0, vmax: 0.6}
+    - {name: "CTS scale A {dose}", task: CTS, file: "durationmaps/{sub}/{sub}_task-CTS_dose-{dose}_desc-twostagefirPeakExpA.nii.gz", doses: [placebo, 5 mg, 10 mg], mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: hot, vmin: 0.0, vmax: 8.0}
+    - {name: "CTS isi_64 over dur_32 {dose}", task: CTS, file: "durationmaps/{sub}/{sub}_task-CTS_dose-{dose}_desc-twostagefirPeakIsiRatio.nii.gz", doses: [placebo, 5 mg, 10 mg], mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: coolwarm, vmin: 0.5, vmax: 1.5}
+    - {name: "CTS delta n {dose_contrast}", task: CTS, file: "durationmaps/{sub}/{sub}_task-CTS_dose-{dose}_desc-twostagefirPeakExpN.nii.gz", dose_contrasts: [[10 mg, placebo], [5 mg, placebo], [10 mg, 5 mg]], mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: RdBu_r, vmin: -0.2, vmax: 0.2}
+    - {name: "CTS delta A {dose_contrast}", task: CTS, file: "durationmaps/{sub}/{sub}_task-CTS_dose-{dose}_desc-twostagefirPeakExpA.nii.gz", dose_contrasts: [[10 mg, placebo], [5 mg, placebo], [10 mg, 5 mg]], mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: RdBu_r, vmin: null, vmax: null}
+    - {name: "CTS delta isi ratio {dose_contrast}", task: CTS, file: "durationmaps/{sub}/{sub}_task-CTS_dose-{dose}_desc-twostagefirPeakIsiRatio.nii.gz", dose_contrasts: [[10 mg, placebo], [5 mg, placebo], [10 mg, 5 mg]], mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: RdBu_r, vmin: -0.5, vmax: 0.5}
+    # goodness of fit of the duration-curve models (in-sample R2), joint CTS mask
+    - {name: "CTS power-law R2", task: CTS, file: "durationmaps/{sub}/{sub}_task-CTS_ses-avg_desc-twostagefirPeakExpR2.nii.gz", mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: hot, vmin: 0.0, vmax: 1.0}
+    - {name: "CTS power-law R2 {dose}", task: CTS, file: "durationmaps/{sub}/{sub}_task-CTS_dose-{dose}_desc-twostagefirPeakExpR2.nii.gz", doses: [placebo, 5 mg, 10 mg], mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: hot, vmin: 0.0, vmax: 1.0}
+    - {name: "CTS log-Gaussian R2", task: CTS, file: "durationmaps/{sub}/{sub}_task-CTS_ses-avg_desc-twostagefirPeakGaussR2.nii.gz", mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: hot, vmin: 0.0, vmax: 1.0}
+    - {name: "CTS log-Gaussian R2 {dose}", task: CTS, file: "durationmaps/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-twostagefirPeakGaussR2.nii.gz", doses: [placebo, 5 mg, 10 mg], mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: hot, vmin: 0.0, vmax: 1.0}
+    - {name: "CTS R2 log-Gaussian minus power law", task: CTS, file: "durationmaps/{sub}/{sub}_task-CTS_ses-avg_desc-twostagefirPeakR2Gain.nii.gz", mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: RdBu_r, vmin: -0.5, vmax: 0.5}
+    - {name: "CTS R2 log-Gaussian minus power law {dose}", task: CTS, file: "durationmaps/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-twostagefirPeakR2Gain.nii.gz", doses: [placebo, 5 mg, 10 mg], mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: RdBu_r, vmin: -0.5, vmax: 0.5}
+    # duration preference (log-Gaussian fit to the duration curve; mu grid 4-2100 ms), joint CTS mask
+    - {name: "CTS preferred duration log10 ms", task: CTS, file: "durationmaps/{sub}/{sub}_task-CTS_ses-avg_desc-twostagefirPeakGaussMu.nii.gz", transform: log10, mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: plasma, vmin: 1.0, vmax: 3.3}
+    - {name: "CTS tuning width sigma", task: CTS, file: "durationmaps/{sub}/{sub}_task-CTS_ses-avg_desc-twostagefirPeakGaussSigma.nii.gz", mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: viridis, vmin: 0.2, vmax: 3.0}
+    - {name: "CTS preferred duration log10 ms {dose}", task: CTS, file: "durationmaps/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-twostagefirPeakGaussMu.nii.gz", doses: [placebo, 5 mg, 10 mg], transform: log10, mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: plasma, vmin: 1.0, vmax: 3.3}
+    - {name: "CTS tuning width sigma {dose}", task: CTS, file: "durationmaps/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-twostagefirPeakGaussSigma.nii.gz", doses: [placebo, 5 mg, 10 mg], mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: viridis, vmin: 0.2, vmax: 3.0}
+    - {name: "CTS delta preferred duration log10 ms {dose_contrast}", task: CTS, file: "durationmaps/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-twostagefirPeakGaussMu.nii.gz", dose_contrasts: [[10 mg, placebo], [5 mg, placebo], [10 mg, 5 mg]], transform: log10, mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: RdBu_r, vmin: -1.0, vmax: 1.0}
+    - {name: "CTS delta tuning width sigma {dose_contrast}", task: CTS, file: "durationmaps/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-twostagefirPeakGaussSigma.nii.gz", dose_contrasts: [[10 mg, placebo], [5 mg, placebo], [10 mg, 5 mg]], mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: RdBu_r, vmin: -1.5, vmax: 1.5}
+
 masks:
   method: python                    # python | freesurfer_cli (needs mri_binarize / mri_convert on PATH)
   erode: 3                          # erosion iterations of the WM+CSF mask (in FreeSurfer 1 mm space, as in prf_analysis)
@@ -154,10 +237,13 @@ fir:
   window_s: [-3.2, 24.0]            # interval around onset; one FIR bin per TR
   fit_mask: brain                   # mask over which voxelwise FIR is fitted (brain | <roi name>)
   voxel_chunk: 50000
+  r2mask_metric: cvr2               # firr2masks step: cvr2 (cross-validated) | r2 (in-sample, high noise floor)
+  r2mask_thr: 0.02                  # ... masks of voxels with the metric above this (fraction)
 
 glmsingle:
   noise_pool: wmcsf                 # wmcsf (eroded WM+CSF mask replaces the GLMdenoise noise pool) | default
   noise_pool_r2_cut: null           # null: whole WM/CSF mask; number (%): additionally require ON/OFF R2 below this
+  r2mask_thr: 2.0                   # glmsr2masks step: binary masks of voxels with type-D R2 above this (%)
   fit_mask: brain                   # must contain the WM/CSF voxels when noise_pool == wmcsf
   wantlibrary: 1
   wantglmdenoise: 1
@@ -232,5 +318,10 @@ slurm:
     summarize: {time: "00:30:00", mem: 16G, cpus: 1}
     group:     {time: "00:30:00", mem: 8G,  cpus: 1}
     durationfigs: {time: "00:30:00", mem: 8G, cpus: 1}
+    glmsr2masks: {time: "00:30:00", mem: 8G, cpus: 1}
+    firr2masks: {time: "00:30:00", mem: 8G, cpus: 1}
+    twostager2masks: {time: "00:30:00", mem: 8G, cpus: 1}
+    flatmaps:  {time: "01:00:00", mem: 16G, cpus: 1}
+    flatmapsgroup: {time: "01:00:00", mem: 16G, cpus: 1}
     simcheck:  {time: "01:00:00", mem: 16G, cpus: 1}
     durationmaps: {time: "01:00:00", mem: 24G, cpus: 1}

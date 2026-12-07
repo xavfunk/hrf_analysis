@@ -204,3 +204,11 @@ def run_glmsingle(settings: dict, sub, ses, overwrite: bool = False, target_name
         for f in ("TYPED_FITHRF_GLMDENOISE_RR.npy", "RUNWISEFIR.npy"):  # everything needed is extracted above
             (raw_dir / f).unlink(missing_ok=True)
     log.info("GLMsingle done for %s %s (median R2 %.2f)", sess.sub, sess.ses, np.nanmedian(r2[vox]))
+
+
+
+def r2_masks(settings: dict, sub) -> list:
+    """Binary masks of GLMsingle type-D R2 > glmsingle.r2mask_thr (%) per fit and session (see r2masks.py)."""
+    from .r2masks import threshold_masks
+
+    return threshold_masks(settings, sub, "glmsingle")

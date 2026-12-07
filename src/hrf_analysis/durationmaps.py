@@ -258,7 +258,7 @@ def _safe(label: str) -> str:
 
 
 def _dose_maps(settings, sub, tag, d, stack, resp_stack, ses_used, ref_img, bg_arr) -> None:
-    """Per dose: power-law fit and isi_64 / dur_32 ratio on the dose's session-averaged amplitudes; difference maps
+    """Per dose: power-law fit (A, n, R2) and isi_64 / dur_32 ratio on the dose's session-averaged amplitudes; difference maps
     of n, A and the ratio between doses.
 
     Contrasts: ``durationmaps.dose_contrasts`` ([[a, b], ...] -> a - b), default: every dose vs the reference, then
@@ -294,12 +294,13 @@ def _dose_maps(settings, sub, tag, d, stack, resp_stack, ses_used, ref_img, bg_a
         ok = np.isfinite(Ym).all(0) & (np.abs(Ym).sum(0) > 0)
         A = np.full(ok.shape, np.nan, np.float32)
         n = np.full(ok.shape, np.nan, np.float32)
+        r2 = np.full(ok.shape, np.nan, np.float32)
         Yv = Ym[:, ok]
         for i in range(0, Yv.shape[1], 50000):
             pw = fit_power_grid(d, Yv[:, i:i + 50000], n_grid)
             sl = np.flatnonzero(ok)[i:i + 50000]
-            A.flat[sl], n.flat[sl] = pw["A"], pw["n"]
-        fits[lev] = {"ExpA": A, "ExpN": n}
+            A.flat[sl], n.flat[sl], r2.flat[sl] = pw["A"], pw["n"], pw["r2"]
+        fits[lev] = {"ExpA": A, "ExpN": n, "ExpR2": r2}
         # isi_64 / dur_32 on the dose's session-averaged amplitudes (same measure as the fits)
         if all(stack[k][1] is not None and stack[k][2] is not None for k in idx):
             isi_m = np.nanmean([stack[k][1] for k in idx], 0)

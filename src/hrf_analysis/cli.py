@@ -15,9 +15,10 @@ from .config import discover_sessions, discover_subjects, load_settings, ses_lab
 
 log = logging.getLogger("hrf_analysis")
 
-PER_SUBJECT = ("masks", "summarize", "simcheck", "durationmaps")
+PER_SUBJECT = ("masks", "summarize", "simcheck", "durationmaps", "glmsr2masks", "firr2masks", "twostager2masks",
+               "flatmaps")
 PER_SESSION = ("confounds", "fir", "glmsingle", "twostage")
-STEPS = PER_SUBJECT + PER_SESSION + ("group", "durationfigs")
+STEPS = PER_SUBJECT + PER_SESSION + ("group", "durationfigs", "flatmapsgroup")
 
 
 def _common(p: argparse.ArgumentParser):
@@ -78,6 +79,12 @@ def run_step(settings: dict, step: str, args) -> None:
             log.info("=== %s %s ===", step, sub)
             if step == "masks":
                 masks.make_masks(settings, sub, overwrite=args.overwrite)
+            elif step == "glmsr2masks":
+                glmsingle_run.r2_masks(settings, sub)
+            elif step in ("firr2masks", "twostager2masks"):
+                from .r2masks import threshold_masks
+
+                threshold_masks(settings, sub, "fir" if step == "firr2masks" else "twostage")
             elif step == "durationmaps":
                 from .durationmaps import run_durationmaps
 
@@ -129,6 +136,17 @@ def main(argv=None) -> int:
         from .slurm import submit
 
         submit(settings, args)
+        return 0
+    if args.step == "flatmaps":          # pycortex, in the 'viz' pixi env: keep the analysis imports out
+        from .flatmaps import render
+
+        for sub in discover_subjects(settings, [s for s in (args.sub or []) if s != "all"] or None):
+            render(settings, sub)
+        return 0
+    if args.step == "flatmapsgroup":     # group flatmap figures (viz env); all subjects in the pycortex db
+        from .flatmaps import render_group
+
+        render_group(settings, [s for s in (args.sub or []) if s != "all"] or None)
         return 0
     run_step(settings, args.step, args)
     return 0

@@ -30,3 +30,27 @@ glmsingle = { git = "https://github.com/cvnlab/GLMsingle.git", rev = "4376f2ae37
 [tasks]
 test = "pytest -q"
 hrf = "python -m hrf_analysis"
+
+# Separate, minimal environment for pycortex (flatmaps); pycortex's pins stay away from the analysis env.
+[feature.viz.dependencies]
+python = "3.11.*"
+numpy = "*"
+scipy = "*"
+nibabel = "*"
+matplotlib = "*"
+pyyaml = "*"
+h5py = "*"
+lxml = "*"
+shapely = "*"
+networkx = "*"
+numexpr = "*"
+tornado = "*"
+imageio = "*"
+cython = "*"
+
+[feature.viz.pypi-dependencies]
+pycortex = "*"
+hrf_analysis = { path = ".", editable = true }
+
+[environments]
+viz = { features = ["viz"], no-default-feature = true }

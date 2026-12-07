@@ -21,5 +21,5 @@ export MPLBACKEND=Agg
 
 cd "{repo}"
 echo "[$(date)] {step} $SUB ${{SES:-}} on $(hostname)"
-pixi run python -m hrf_analysis {step} --sub "$SUB" "${{SES_ARG[@]}}" --settings "{settings}" {args}
+pixi run{pixi_env} python -m hrf_analysis {step} --sub "$SUB" "${{SES_ARG[@]}}" --settings "{settings}" {args}
 echo "[$(date)] done"

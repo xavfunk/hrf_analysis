@@ -109,3 +109,11 @@ targets live under `tasks.<task>` in `settings.yml`. Outputs share folders but c
   one figure per dose contrast x parameter (dExpN, dExpA, dIsiRatio) in `figures/group/durationmaps/`, one row
   per participant, `durationmaps.mosaic_slices` axial slices up to world z = `mosaic_z_max_mm` (35 mm), cropped
   to the occipital extent of each participant's data, shared colour scale.
+
+## Flatmaps (pycortex)
+`pixi run -e viz hrf flatmaps --sub 19` renders the main results on the subject's flatmap from the pycortex
+database in `paths.pycortex` (default `<derivatives>/pycortex/db`), into `figures/sub-XX/sub-XX_flatmaps/`. pycortex
+lives in its own pixi environment (`viz`); the global pycortex config is not changed. On first use the transform
+`hrf_bold` (database surfaces, which are in scanner coordinates, to the BOLD grid) is saved into the database. Maps,
+masks, thresholds and colour ranges are listed under `flatmaps.maps` in `settings.yml`. On SLURM:
+`pixi run hrf submit flatmaps` (runs in the `viz` environment automatically).

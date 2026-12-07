@@ -28,7 +28,7 @@ TEMPLATE = REPO_ROOT / "slurm" / "job.sh.tmpl"
 
 
 def _tasks(settings, step, args) -> list[str]:
-    if step in ("group", "durationfigs"):
+    if step in ("group", "durationfigs", "flatmapsgroup"):
         return ["all"]          # single task; --sub is ignored by the group step
     if step in PER_SUBJECT:
         return discover_subjects(settings, args.sub)
@@ -78,7 +78,8 @@ def write_job(settings, step, args, extra: str = "", label: str | None = None, t
         if e:
             cli_args.append(e)
     script = TEMPLATE.read_text().format(
-        step=step, jobname=f"{label}-{settings['data']['task']}", time=res["time"], mem=res["mem"], cpus=res["cpus"], last=len(tasks) - 1, logdir=logdir,
+        step=step, pixi_env=" -e viz" if step in ("flatmaps", "flatmapsgroup") else "",
+        jobname=f"{label}-{settings['data']['task']}", time=res["time"], mem=res["mem"], cpus=res["cpus"], last=len(tasks) - 1, logdir=logdir,
         sbatch_extra="\n".join(sbatch_extra), extra_lines="\n".join(sl.get("extra_lines") or []),
         taskfile=taskfile, repo=REPO_ROOT, settings=settings["_source"], args=" ".join(cli_args))
     job = jobdir / f"{label}_task-{settings['data']['task']}_{stamp}.sh"
