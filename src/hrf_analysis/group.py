@@ -77,11 +77,19 @@ def collect(settings: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
         if t.empty:
             log.warning("%s: no region-target time courses (no average_before/average_after targets resolved)",
                         d.name)
-        tcs.append(t)
-        mts.append(m)
+        else:              # an empty table would turn the numeric columns of the concatenation into object dtype
+            tcs.append(t)
+        if not m.empty:
+            mts.append(m)
     if not mts:
         raise FileNotFoundError(f"no usable subject summaries in {root}")
-    tc, mt = pd.concat(tcs, ignore_index=True), pd.concat(mts, ignore_index=True)
+    tc = pd.concat(tcs, ignore_index=True) if tcs else pd.DataFrame(columns=["target", "fold", "condition", "time",
+                                                                               "value", "aggregation", "stream"])
+    mt = pd.concat(mts, ignore_index=True)
+    for df, cols in ((tc, ("time", "value", "sem")), (mt, ())):
+        for col in cols:
+            if col in df:
+                df[col] = pd.to_numeric(df[col], errors="coerce")
     for df in (tc, mt):
         if "condition" in df:
             c = df["condition"].astype(str)
