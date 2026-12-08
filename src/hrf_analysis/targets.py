@@ -214,6 +214,23 @@ def _threshold(spec, ctx):
     return within & (np.nan_to_num(metric, nan=-np.inf) > float(spec["thr"]))
 
 
+@selector("threshold_topk")
+def _threshold_topk(spec, ctx):
+    """Voxels of ``roi`` with metric >= ``thr``; if fewer than ``k`` pass, the ``k`` best voxels instead."""
+    within, metric = _within_kept(ctx, spec), ctx.metric_map(spec)
+    if within is None or metric is None:
+        return None
+    vals = np.where(within, np.nan_to_num(metric, nan=-np.inf), -np.inf)
+    out = vals >= float(spec["thr"])
+    k = min(int(spec["k"]), int(within.sum()))
+    if out.sum() < k:
+        out = np.zeros(within.shape, bool)
+        out.flat[np.argsort(vals, axis=None)[::-1][:k]] = True
+        log.info("target %s: fewer than %d voxels with %s >= %s, using the %d best", spec["name"], k, spec["metric"],
+                 spec["thr"], k)
+    return out
+
+
 @selector("intersect")
 def _intersect(spec, ctx):
     out = None
@@ -223,6 +240,9 @@ def _intersect(spec, ctx):
             return None
         out = m if out is None else out & m
     return out
+
+
+SELECTION_IN_REGION = ("roi_topk", "threshold", "threshold_topk")   # vein exclusion applied before selecting
 
 
 @dataclass
@@ -255,14 +275,14 @@ def resolve_targets(ctx: Context, aggregations=AGGREGATIONS, names=None) -> tupl
         excluded = None
         if spec.get("exclude_low_intensity") and mask is not None:
             # region the percentile was computed in: the selection's ROI for top-k/threshold, else the selection
-            region = _within(ctx, spec) if spec["selection"] in ("roi_topk", "threshold") else mask
+            region = _within(ctx, spec) if spec["selection"] in SELECTION_IN_REGION else mask
             excluded = region & ctx.masks["brain"] & ~intensity_keep(ctx, spec, region)
         if mask is None or not mask.any():
             log.warning("%s %s: target %s could not be resolved (missing ROI/metric or empty), skipped",
                         sub_label(ctx.sub), ses_label(ctx.ses), spec["name"])
             skipped.append(spec["name"])
             continue
-        if spec.get("exclude_low_intensity") and spec["selection"] not in ("roi_topk", "threshold"):
+        if spec.get("exclude_low_intensity") and spec["selection"] not in SELECTION_IN_REGION:
             n0 = int(mask.sum())
             mask = mask & intensity_keep(ctx, spec, mask)
             log.info("target %s: excluded %d low-intensity voxels", spec["name"], n0 - int(mask.sum()))

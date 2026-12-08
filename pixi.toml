@@ -54,3 +54,22 @@ hrf_analysis = { path = ".", editable = true }
 
 [environments]
 viz = { features = ["viz"], no-default-feature = true }
+rois = { features = ["rois"], no-default-feature = true }
+
+# ROI toolchain (aot_rois, cloned next to this repo as ../aot_roi): Wang atlas -> subject surface -> BOLD-grid masks.
+# FreeSurfer itself comes from rois.freesurfer_home in settings.yml (not from pixi).
+[feature.rois]
+platforms = ["linux-64", "osx-arm64"]      # aot_rois pulls antspyx: no osx-64 wheels (would build ITK from source)
+
+[feature.rois.system-requirements]
+macos = "14.0"                             # antspyx arm64 wheels are tagged macosx_14_0
+
+[feature.rois.dependencies]
+python = "3.11.*"
+numpy = "*"
+nibabel = "*"
+pyyaml = "*"
+
+[feature.rois.pypi-dependencies]
+aot_rois = { path = "../aot_roi", editable = true }
+hrf_analysis = { path = ".", editable = true }

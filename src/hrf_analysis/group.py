@@ -462,6 +462,8 @@ def run_group(settings: dict) -> None:
                 if label:
                     plot_duration_response(mt, t, settings, f"{pre}_duration_by-{label}.png",
                                            f"group (n={n_sub}) {task} {t}", by=label, order=cfg["order"])
+    if settings.get("roi_grids"):
+        plot_roi_grids(tc, mt, zt, plaw, settings, cfg if label else None, fig_dir, n_sub)
     log.info("group figures for %d targets -> %s", len(targets), fig_dir)
     if (settings["paths"]["output"] / "durationmaps").exists() and "durationmaps" in settings:
         from .durationmaps import plot_contrast_mosaics
@@ -1213,6 +1215,208 @@ def plot_cts_model_summary(mt: pd.DataFrame, zt: pd.DataFrame, pl: pd.DataFrame,
     fig.tight_layout()
     fig.savefig(out, dpi=120)
     plt.close(fig)
+
+
+# ---------------------------------------------------------------------------
+# ROI grids (settings roi_grids: 3 x 3 panels, one per region target)
+# ---------------------------------------------------------------------------
+def _roi_label(target: str) -> str:
+    return target.removesuffix("_before").removesuffix("_after").removesuffix("lv")
+
+
+def plot_roi_grids(tc: pd.DataFrame, mt: pd.DataFrame, zt: pd.DataFrame, pl: pd.DataFrame, settings: dict,
+                   cfg: dict | None, fig_dir, n_sub: int) -> None:
+    """Per roi_grid and method (stream): (1) modeled responses per condition (mean over subjects; sessions averaged
+    within subject), (2) CTS-model fits per dose (data: mean +- SEM over subjects; curve: model fitted to the group
+    mean of each dose), and (3) per grid, power-law exponent and CTS-model parameters across ROIs by dose."""
+    from .durationmaps import fit_zhou_grid, zhou_bank, zhou_predict
+
+    plt = _plt()
+    task = settings["data"]["task"]
+    measure = duration_measures(settings)[0]
+    dur, npulse = _durations(settings)
+    conds_all = [c for c in condition_names(settings)]
+    single = sorted([c for c in dur if npulse[c] == 1], key=dur.get)
+    null = _null_conditions(settings)
+    _, _, isi, sets, zcfg = _cts_model_inputs(settings)
+    conds_fit = single + ([isi] if isi else [])
+    label = cfg["label"] if cfg else None
+    lab = label or "level"
+    levels = cfg["order"] if cfg else ["all"]
+    colors = _condition_colors(levels)
+    ccol = {c: plt.cm.viridis(i / max(len(single) - 1, 1)) for i, c in enumerate(single)}
+    ticks = [dur[c] for c in single]
+    x0 = min(ticks) / 2.5
+    dd = np.geomspace(min(ticks), max(ticks), 40)
+    curve_sets = [[[0.0, float(t)]] for t in dd]
+    dd_lin = np.linspace(0.0, max(ticks), 60)
+    curve_sets_lin = [[[0.0, float(t)]] if t > 0 else [] for t in dd_lin]
+    agg = "average_before"
+    for grid in settings["roi_grids"]:
+        tg = [t for t in grid["targets"] if t in set(mt.target)]
+        if not tg:
+            continue
+        streams = [s for s in STREAM_STYLE if s in set(mt[mt.target.isin(tg)].stream)]
+        pre = fig_dir / f"group_task-{task}_grid-{grid['name']}"
+        nr = int(np.ceil(len(tg) / 3))
+        for stream in streams:
+            # (1) modeled responses
+            fig, axes = plt.subplots(nr, 3, figsize=(15, 3.6 * nr), squeeze=False, sharex=True)
+            for ax, t in zip(axes.flat, tg):
+                d = tc[(tc.target == t) & (tc.stream == stream) & (tc.aggregation == agg) & (tc.fold == "all")]
+                for c in conds_all:
+                    dc = d[d.condition == c]
+                    if dc.empty:
+                        continue
+                    m = dc.groupby(["sub", "time"])["value"].mean().groupby("time").mean()
+                    style = dict(color=ccol.get(c, "0.5" if npulse.get(c) == 0 else "tab:red"),
+                                 ls="--" if npulse.get(c, 1) != 1 else "-", lw=1.4)
+                    ax.plot(m.index, m.values, label=c, **style)
+                nv = mt[(mt.target == t) & (mt.stream == stream)]["n_voxels"].median()
+                ax.set_title(f"{_roi_label(t)} ({nv:.0f} voxels)", fontsize=10)
+                ax.axhline(0, color="k", lw=0.5), ax.axvline(0, color="k", lw=0.5)
+            for ax in axes.flat[len(tg):]:
+                ax.axis("off")
+            for ax in axes[-1]:
+                ax.set_xlabel("time from onset (s)")
+            for ax in axes[:, 0]:
+                ax.set_ylabel("% signal change")
+            axes.flat[0].legend(fontsize=7, frameon=False, ncol=2)
+            fig.suptitle(f"group (n={n_sub}) {task} {grid.get('title', grid['name'])}: modeled responses, "
+                         f"{STREAM_STYLE[stream]['label']} (sessions averaged)", fontsize=11)
+            fig.tight_layout()
+            fig.savefig(f"{pre}_stream-{stream}_responses.png", dpi=110)
+            plt.close(fig)
+            # (1b) modeled responses split by dose: rows = doses, columns = ROIs (shared y per column)
+            if label:
+                levs = [lv for lv in levels if lv in set(tc[label].dropna())]
+                fig, axes = plt.subplots(len(levs), len(tg), figsize=(2.6 * len(tg), 2.4 * len(levs)), squeeze=False,
+                                         sharex=True, sharey="col")
+                for j, t in enumerate(tg):
+                    d = tc[(tc.target == t) & (tc.stream == stream) & (tc.aggregation == agg) & (tc.fold == "all")]
+                    for i, lev in enumerate(levs):
+                        ax = axes[i, j]
+                        dl = d[d[label] == lev]
+                        for c in conds_all:
+                            dc = dl[dl.condition == c]
+                            if dc.empty:
+                                continue
+                            m = dc.groupby(["sub", "time"])["value"].mean().groupby("time").mean()
+                            ax.plot(m.index, m.values, color=ccol.get(c, "0.5" if npulse.get(c) == 0 else "tab:red"),
+                                    ls="--" if npulse.get(c, 1) != 1 else "-", lw=1.1, label=c)
+                        ax.axhline(0, color="k", lw=0.4), ax.axvline(0, color="k", lw=0.4)
+                        if i == 0:
+                            ax.set_title(_roi_label(t), fontsize=10)
+                        if j == 0:
+                            ax.set_ylabel(f"{lev}\n% signal change", fontsize=9)
+                        if i == len(levs) - 1:
+                            ax.set_xlabel("time (s)", fontsize=8)
+                        ax.tick_params(labelsize=7)
+                h, lb = axes[0, 0].get_legend_handles_labels()
+                fig.legend(h, lb, loc="upper center", ncol=len(lb), fontsize=8, frameon=False, bbox_to_anchor=(0.5, 0.995))
+                fig.suptitle(f"group (n={n_sub}) {task} {grid.get('title', grid['name'])}: modeled responses by {label}, "
+                             f"{STREAM_STYLE[stream]['label']}", fontsize=11, y=1.03)
+                fig.tight_layout(rect=(0, 0, 1, 0.96))
+                fig.savefig(f"{pre}_stream-{stream}_responses_by-{label}.png", dpi=110, bbox_inches="tight")
+                plt.close(fig)
+            # (2) CTS-model fits per dose, on a log and on a linear duration axis
+            for lg in (True, False):
+                fig, axes = plt.subplots(nr, 3, figsize=(15, 3.6 * nr), squeeze=False)
+                for ax, t in zip(axes.flat, tg):
+                    ms = mt[(mt.target == t) & (mt.stream == stream) & (mt.aggregation == agg)
+                            & mt.condition.isin(conds_fit + null)]
+                    ms = ms[ms[label].notna()] if label else ms.assign(level="all")
+                    for lev in levels:
+                        gm = _subject_means(ms[ms[lab] == lev], measure, ["condition"]).set_index("condition")
+                        if not all(c in gm.index for c in conds_fit):
+                            continue
+                        for c in null:
+                            if c not in gm.index and stream.startswith("glmsingle"):
+                                gm.loc[c, ["mean", "sem"]] = [0.0, 0.0]
+                        nulls = [c for c in null if c in gm.index]
+                        params, S = zhou_bank(_cts_sets(nulls, sets), zcfg)
+                        f = fit_zhou_grid(gm.loc[nulls + conds_fit, "mean"].to_numpy(float)[:, None], params, S)
+                        ax.errorbar([1000 * dur[c] for c in single], gm.loc[single, "mean"], yerr=gm.loc[single, "sem"],
+                                    color=colors[lev], ls="none", marker="o", ms=3.5, capsize=2)
+                        for c in nulls:
+                            ax.errorbar(1000 * (x0 if lg else 0.0), gm.loc[c, "mean"], yerr=gm.loc[c, "sem"], color=colors[lev], ls="none",
+                                        marker="o", ms=3.5, capsize=2)
+                        if isi:
+                            ax.errorbar(1000 * dur[isi] * 1.04, gm.loc[isi, "mean"], yerr=gm.loc[isi, "sem"],
+                                        color=colors[lev], ls="none", marker="o", mfc="white", ms=4, capsize=2)
+                        if np.isfinite(f["tau"][0]):
+                            tau, sg, nn, gg = f["tau"][0] / 1000, f["sigma"][0], f["n"][0], f["g"][0]
+                            ax.plot(1000 * (dd if lg else dd_lin), gg * zhou_predict(curve_sets if lg else curve_sets_lin, tau, sg, nn, zcfg),
+                                    color=colors[lev], lw=1.3,
+                                    label=f"{lev}: tau {1000 * tau:.0f} ms, sigma {sg:.2g}, R2 {f['r2'][0]:.2f}")
+                            if isi:
+                                ax.plot(1000 * dur[isi] * 1.04, gg * zhou_predict([sets[-1]], tau, sg, nn, zcfg)[0],
+                                        marker="x", color=colors[lev], ms=6, ls="none")
+                            if nulls:
+                                ax.plot(1000 * (x0 if lg else 0.0), 0.0, marker="x", color=colors[lev], ms=6, ls="none")
+                    if lg:
+                        ax.set_xscale("log")
+                        ax.set_xticks([1000 * v for v in ([x0] if null else []) + ticks],
+                                      (["0"] if null else []) + [f"{1000 * v:.0f}" for v in ticks])
+                        ax.minorticks_off()
+                    else:
+                        ax.set_xlim(-15, 1000 * max(ticks) * 1.08)
+                        ax.set_ylim(bottom=min(0, ax.get_ylim()[0]))
+                    ax.set_title(_roi_label(t), fontsize=10)
+                    ax.legend(fontsize=6, frameon=False)
+                for ax in axes.flat[len(tg):]:
+                    ax.axis("off")
+                for ax in axes[-1]:
+                    ax.set_xlabel("duration (ms)")
+                for ax in axes[:, 0]:
+                    ax.set_ylabel(METRIC_LABELS.get(measure, measure))
+                fig.suptitle(f"group (n={n_sub}) {task} {grid.get('title', grid['name'])}: CTS model (Zhou et al. 2018), "
+                             f"{STREAM_STYLE[stream]['label']}; measure {measure}"
+                             + (f"; open: {isi}, x: model" if isi else "") + ("" if lg else "; linear duration axis"), fontsize=11)
+                fig.tight_layout()
+                fig.savefig(f"{pre}_stream-{stream}_ctsmodel{'' if lg else '_linear'}.png", dpi=110)
+                plt.close(fig)
+        # (3) parameters across ROIs by dose, rows = methods
+        z = zt[(zt.target.isin(tg)) & (zt.measure == measure) & (zt.aggregation == agg)] if len(zt) else zt
+        p = pl[(pl.target.isin(tg)) & (pl.aggregation == agg)] if len(pl) else pl
+        if "measure" in p:
+            p = p[p.measure == measure]
+        cols = [("power law n", p, "n", False), ("CTS tau (ms)", z, "tau_ms", True), ("CTS sigma", z, "sigma", True),
+                ("CTS fit R2", z, "fit_r2", False)]
+        fig, axes = plt.subplots(len(streams), len(cols), figsize=(4.2 * len(cols), 2.9 * len(streams)), squeeze=False)
+        xr = np.arange(len(tg))
+        for i, stream in enumerate(streams):
+            for j, (ttl, df, col, logy) in enumerate(cols):
+                ax = axes[i, j]
+                if df is None or not len(df):
+                    ax.axis("off")
+                    continue
+                dfs = df[df.stream == stream]
+                for k, lev in enumerate(levels):
+                    v = dfs[dfs[lab] == lev].groupby(["target", "sub"])[col].mean()
+                    if logy:
+                        v = np.log10(v)
+                    g = v.groupby("target").agg(["mean", "std", "count"]).reindex(tg)
+                    off = (k - (len(levels) - 1) / 2) * 0.12
+                    yv, ye = g["mean"], g["std"] / np.sqrt(g["count"])
+                    if logy:
+                        yv, ye = 10 ** yv, None
+                    ax.errorbar(xr + off, yv, yerr=ye, color=colors[lev], marker="o", ms=4, lw=1, capsize=2,
+                                label=str(lev))
+                if logy:
+                    ax.set_yscale("log")
+                ax.set_xticks(xr, [_roi_label(t) for t in tg], fontsize=8)
+                if i == 0:
+                    ax.set_title(ttl, fontsize=10)
+                if j == 0:
+                    ax.set_ylabel(STREAM_STYLE[stream]["label"], fontsize=9)
+        axes[0, 0].legend(fontsize=7, frameon=False)
+        fig.suptitle(f"group (n={n_sub}) {task} {grid.get('title', grid['name'])}: duration-curve parameters across ROIs "
+                     f"(measure {measure}; mean +- SEM over subjects; tau, sigma: geometric mean)", fontsize=11)
+        fig.tight_layout()
+        fig.savefig(f"{pre}_parameters.png", dpi=110)
+        plt.close(fig)
+    log.info("ROI grid figures (%d grids) -> %s", len(settings["roi_grids"]), fig_dir)
 
 # ---------------------------------------------------------------------------
 # Dose effects on CTS vs dose effects on the HRF (same voxels)

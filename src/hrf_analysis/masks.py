@@ -188,12 +188,33 @@ def load_session_masks(settings: dict, sub, ses) -> dict[str, np.ndarray]:
 
 
 def load_roi(settings: dict, sub, roi: str, ref: nib.Nifti1Image) -> np.ndarray | None:
-    """ROI mask on the BOLD grid, or None if the file does not exist."""
+    """ROI mask on the BOLD grid, or None if the file does not exist.
+
+    ``roi``: a name for ``masks.roi_pattern`` (under paths.rois, e.g. FScortexGM); ``<source>:<name>`` for
+    ``masks.roi_sources`` (patterns under paths.output, e.g. ``wang:V1v`` from the rois step); or a group in
+    ``masks.roi_groups`` (union of its members, e.g. V1 = [wang:V1v, wang:V1d]).
+    """
+    m = settings["masks"]
+    groups = m.get("roi_groups") or {}
+    if roi in groups:
+        parts = [load_roi(settings, sub, r, ref) for r in groups[roi]]
+        if any(p is None for p in parts):
+            log.warning("ROI group %s incomplete for %s: missing %s", roi, sub_label(sub, settings),
+                        [r for r, p in zip(groups[roi], parts) if p is None])
+        parts = [p for p in parts if p is not None]
+        return np.logical_or.reduce(parts) if parts else None
     s = sub_label(sub, settings)
-    rel = settings["masks"]["roi_pattern"].format(sub=s, roi=roi)
-    hits = sorted(settings["paths"]["rois"].glob(rel))
+    if ":" in roi:
+        src, name = roi.split(":", 1)
+        pat = (m.get("roi_sources") or {}).get(src)
+        if pat is None:
+            raise ValueError(f"ROI {roi!r}: no masks.roi_sources entry {src!r}")
+        base, rel = settings["paths"]["output"], pat.format(sub=s, roi=name)
+    else:
+        base, rel = settings["paths"]["rois"], m["roi_pattern"].format(sub=s, roi=roi)
+    hits = sorted(base.glob(rel))
     if not hits:
-        log.warning("ROI %s not found for %s (%s/%s)", roi, s, settings["paths"]["rois"], rel)
+        log.warning("ROI %s not found for %s (%s/%s)", roi, s, base, rel)
         return None
     if len(hits) > 1:
         raise ValueError(f"ROI pattern matched several files: {hits}")

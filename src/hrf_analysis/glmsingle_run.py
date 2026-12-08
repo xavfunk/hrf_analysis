@@ -53,7 +53,12 @@ def hrf_library(stimdur: float, dt: float, tr: float) -> tuple[np.ndarray, np.nd
     return np.arange(fine.shape[1]) * dt, fine / tr_max
 
 
-def run_glmsingle(settings: dict, sub, ses, overwrite: bool = False, target_names=None) -> None:
+def run_glmsingle(settings: dict, sub, ses, overwrite: bool = False, target_names=None,
+                  regions_only: bool = False) -> None:
+    """``regions_only``: fit only the noise-pool (WM/CSF) voxels + the region pseudo-voxels, with the number of
+    GLMdenoise PCs fixed to the one the full (voxelwise) fit chose (``pcstop = -pcnum``). Noise regressors, HRF
+    selection and ridge fraction of a pseudo-voxel are then those of the full fit, at a fraction of the time. Writes
+    only the regions table (voxel maps of the full fit are left untouched)."""
     from glmsingle.glmsingle import GLM_single
 
     from .masks import load_session_masks
@@ -61,7 +66,7 @@ def run_glmsingle(settings: dict, sub, ses, overwrite: bool = False, target_name
 
     g, d = settings["glmsingle"], settings["data"]
     out_hrf = result_path(settings, "glmsingle", sub, ses, "hrfindex")
-    if out_hrf.exists() and not overwrite:
+    if out_hrf.exists() and not overwrite and not regions_only:
         log.info("GLMsingle outputs exist for %s %s, skipping (use --overwrite)", sub, ses)
         return
 
@@ -73,6 +78,18 @@ def run_glmsingle(settings: dict, sub, ses, overwrite: bool = False, target_name
     if fit_mask is None:
         raise FileNotFoundError(f"glmsingle.fit_mask {g.get('fit_mask')!r} not found")
     fit_mask = fit_mask & brain
+    pcstop = None
+    if regions_only:
+        if g["noise_pool"] != "wmcsf":
+            raise ValueError("regions_only needs glmsingle.noise_pool: wmcsf (the pool must not depend on the fit)")
+        meta_p = result_path(settings, "glmsingle", sub, ses, "glmsingle", "json", create=False)
+        if not meta_p.exists():
+            raise FileNotFoundError(f"{meta_p} missing: regions_only reuses the number of GLMdenoise PCs of the full "
+                                    f"fit (run glmsingle without --regions-only first)")
+        pcstop = -int(json.loads(meta_p.read_text())["pcnum"])
+        fit_mask = wmcsf & brain
+        log.info("regions only: %d noise-pool voxels + region pseudo-voxels, %d GLMdenoise PCs (from the full fit)",
+                 int(fit_mask.sum()), -pcstop)
     if g["noise_pool"] == "wmcsf" and (wmcsf & ~fit_mask).any():
         log.warning("%d WM/CSF voxels lie outside glmsingle.fit_mask and cannot enter the noise pool",
                     int((wmcsf & ~fit_mask).sum()))
@@ -111,6 +128,8 @@ def run_glmsingle(settings: dict, sub, ses, overwrite: bool = False, target_name
         "n_pcs": g.get("n_pcs", 10),
         "wantfileoutputs": [0, 0, 0, 1], "wantmemoryoutputs": [0, 1, 1, 1],
     }
+    if pcstop is not None:
+        opt["pcstop"] = pcstop
     pool = None
     if g["noise_pool"] == "wmcsf":
         pool = np.zeros(n_total, bool)
@@ -124,9 +143,9 @@ def run_glmsingle(settings: dict, sub, ses, overwrite: bool = False, target_name
         raise ValueError(f"Unknown glmsingle.noise_pool {g['noise_pool']!r}")
 
     session_dir = out_dir(settings, "glmsingle", sub, ses)
-    raw_dir = session_dir / f"glmsingle_raw_task-{d['task']}"       # GLMsingle wipes this folder
+    raw_dir = session_dir / f"glmsingle_raw_task-{d['task']}{'_regions' if regions_only else ''}"   # wiped by GLMsingle
     fig_dir = (out_dir(settings, "figures", sub) / f"{file_prefix(settings, sub, ses)}_glmsingle"
-               if g.get("save_figures", True) else None)          # GLMsingle wipes this folder too
+               if g.get("save_figures", True) and not regions_only else None)   # GLMsingle wipes this folder too
     # GLMsingle creates/wipes ./GLMestimatesingletrial* in the working directory when no folder is given;
     # run it from the session folder so parallel jobs never share a working directory
     with contextlib.chdir(session_dir):
@@ -156,33 +175,34 @@ def run_glmsingle(settings: dict, sub, ses, overwrite: bool = False, target_name
     def save(desc, vals, fill=np.nan):
         io.save_nifti(vals, fit_mask, sess.ref_img, result_path(settings, "glmsingle", sub, ses, desc), fill=fill)
 
-    # type D (final model). hrfindex is 1-based (0 = outside the fit mask)
-    save("hrfindex", hrf_idx[vox] + 1, 0)
-    save("r2", r2[vox])
     if betas.shape[1] != len(trial_cond):
         raise RuntimeError(f"{betas.shape[1]} GLMsingle betas but {len(trial_cond)} trials in the design")
-    cond_betas = np.stack([betas[:, trial_cond == c].mean(1) for c in range(len(names))], 1)   # (V, n_cond)
-    save("meanbeta", betas[vox].mean(1))
-    save("condbetas", cond_betas[vox] if len(names) > 1 else cond_betas[vox, 0])
-    save("meanvol", meanvol[vox], 0)
-    save("betas", betas[vox], 0)
-    save("hrfindexrun", flat(typed, "HRFindexrun")[vox] + 1, 0)   # per run (one volume per run)
-    save("r2run", flat(typed, "R2run")[vox])                      # per run
-    if "FRACvalue" in typed and typed["FRACvalue"] is not None:
-        save("fracvalue", flat(typed, "FRACvalue")[vox, 0])       # chosen ridge fraction (1 = no shrinkage)
-    # mean betas without ridge, for comparison with FIR's least-squares amplitudes
-    for key, desc in (("typeb", "meanbetaTypeB"), ("typec", "meanbetaTypeC")):
-        if key in results:
-            save(desc, flat(results[key], "betasmd")[vox].mean(1))
-    if pool is not None:
-        save("noisepool", pool[vox].astype(np.float32), 0)
+    if not regions_only:      # voxel maps (the region-only fit leaves those of the full fit untouched)
+        # type D (final model). hrfindex is 1-based (0 = outside the fit mask)
+        save("hrfindex", hrf_idx[vox] + 1, 0)
+        save("r2", r2[vox])
+        cond_betas = np.stack([betas[:, trial_cond == c].mean(1) for c in range(len(names))], 1)   # (V, n_cond)
+        save("meanbeta", betas[vox].mean(1))
+        save("condbetas", cond_betas[vox] if len(names) > 1 else cond_betas[vox, 0])
+        save("meanvol", meanvol[vox], 0)
+        save("betas", betas[vox], 0)
+        save("hrfindexrun", flat(typed, "HRFindexrun")[vox] + 1, 0)   # per run (one volume per run)
+        save("r2run", flat(typed, "R2run")[vox])                      # per run
+        if "FRACvalue" in typed and typed["FRACvalue"] is not None:
+            save("fracvalue", flat(typed, "FRACvalue")[vox, 0])       # chosen ridge fraction (1 = no shrinkage)
+        # mean betas without ridge, for comparison with FIR's least-squares amplitudes
+        for key, desc in (("typeb", "meanbetaTypeB"), ("typec", "meanbetaTypeC")):
+            if key in results:
+                save(desc, flat(results[key], "betasmd")[vox].mean(1))
+        if pool is not None:
+            save("noisepool", pool[vox].astype(np.float32), 0)
 
-    meta = {"runs": sess.runs, "bold": [p.name for p in sess.bold_paths], "conditions": names,
-            "n_trials_per_condition": {c: int((trial_cond == k).sum()) for k, c in enumerate(names)},
-            "stimdur": d["stimdur"], "n_trials": int(betas.shape[1]), "pcnum": int(np.asarray(typed["pcnum"]).item()),
-            "noise_pool": g["noise_pool"], "noise_pool_voxels": None if pool is None else int(pool.sum()),
-            "hrfindex": "1-based index into glmsingle getcanonicalhrflibrary(stimdur, tr)", "glmsingle": g}
-    result_path(settings, "glmsingle", sub, ses, "glmsingle", "json").write_text(json.dumps(meta, indent=2, default=str))
+        meta = {"runs": sess.runs, "bold": [p.name for p in sess.bold_paths], "conditions": names,
+                "n_trials_per_condition": {c: int((trial_cond == k).sum()) for k, c in enumerate(names)},
+                "stimdur": d["stimdur"], "n_trials": int(betas.shape[1]), "pcnum": int(np.asarray(typed["pcnum"]).item()),
+                "noise_pool": g["noise_pool"], "noise_pool_voxels": None if pool is None else int(pool.sum()),
+                "hrfindex": "1-based index into glmsingle getcanonicalhrflibrary(stimdur, tr)", "glmsingle": g}
+        result_path(settings, "glmsingle", sub, ses, "glmsingle", "json").write_text(json.dumps(meta, indent=2, default=str))
 
     if targets:
         rows = []

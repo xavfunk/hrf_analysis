@@ -138,6 +138,7 @@ def settings(dataset, tmp_path):
     # pin everything the synthetic data depends on, so tests do not follow project settings.yml edits
     s["paths"]["rois"] = root / "rois"
     s["masks"]["roi_pattern"] = "{sub}/{sub}_space-T1w_res-1p25mm_roi-{roi}_mask.nii.gz"
+    s["masks"]["roi_groups"] = {}     # synthetic ROI files (e.g. V1) instead of the atlas groups in settings.yml
     s["group"] = {**(s.get("group") or {}), "conditions_file": None}
     s["targets"] = [
         {"name": "brain_vox", "selection": "all_in_mask", "mask": "brain", "aggregation": "voxel"},

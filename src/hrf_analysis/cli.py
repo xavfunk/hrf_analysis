@@ -16,9 +16,9 @@ from .config import discover_sessions, discover_subjects, load_settings, ses_lab
 log = logging.getLogger("hrf_analysis")
 
 PER_SUBJECT = ("masks", "summarize", "simcheck", "durationmaps", "glmsr2masks", "firr2masks", "twostager2masks",
-               "flatmaps")
+               "flatmaps", "roiseries")
 PER_SESSION = ("confounds", "fir", "glmsingle", "twostage")
-STEPS = PER_SUBJECT + PER_SESSION + ("group", "durationfigs", "flatmapsgroup")
+STEPS = PER_SUBJECT + PER_SESSION + ("group", "durationfigs", "flatmapsgroup", "rois")
 
 
 def _common(p: argparse.ArgumentParser):
@@ -44,6 +44,9 @@ def build_parser() -> argparse.ArgumentParser:
         if step == "fir":
             s.add_argument("--skip-voxel", action="store_true",
                            help="only (re)fit average_before region targets, e.g. after other sessions finished")
+        if step in ("glmsingle", "twostage"):
+            s.add_argument("--regions-only", action="store_true",
+                           help="only (re)fit average_before region targets (voxel maps of the full fit untouched)")
     s = sp.add_parser("list")
     _common(s)
     s = sp.add_parser("submit")
@@ -53,6 +56,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--after", help="SLURM job id this submission depends on (afterok)")
     s.add_argument("--overwrite", action="store_true", help="pass --overwrite to every task")
     s.add_argument("--skip-voxel", action="store_true", help="pass --skip-voxel to every fir task (region fits only)")
+    s.add_argument("--regions-only", action="store_true", help="pass --regions-only to glmsingle / twostage tasks")
     s.add_argument("--extra", default="", help="other CLI args for every task; write as --extra='--flag value'")
     return p
 
@@ -89,6 +93,10 @@ def run_step(settings: dict, step: str, args) -> None:
                 from .durationmaps import run_durationmaps
 
                 run_durationmaps(settings, sub)
+            elif step == "roiseries":
+                from .roiseries import run_roiseries
+
+                run_roiseries(settings, sub)
             elif step == "simcheck":
                 from .simcheck import run_simcheck
 
@@ -111,11 +119,12 @@ def run_step(settings: dict, step: str, args) -> None:
             fir.run_fir(settings, sub, ses, overwrite=args.overwrite, target_names=args.targets,
                         skip_voxel=args.skip_voxel)
         elif step == "glmsingle":
-            glmsingle_run.run_glmsingle(settings, sub, ses, overwrite=args.overwrite, target_names=args.targets)
+            glmsingle_run.run_glmsingle(settings, sub, ses, overwrite=args.overwrite, target_names=args.targets,
+                                        regions_only=getattr(args, "regions_only", False))
         elif step == "twostage":
             from .twostage import run_twostage
 
-            run_twostage(settings, sub, ses, overwrite=args.overwrite)
+            run_twostage(settings, sub, ses, overwrite=args.overwrite, regions_only=getattr(args, "regions_only", False))
 
 
 def main(argv=None) -> int:
@@ -143,6 +152,10 @@ def main(argv=None) -> int:
         for sub in discover_subjects(settings, [s for s in (args.sub or []) if s != "all"] or None):
             render(settings, sub)
         return 0
+    if args.step == "rois":              # aot_rois toolchain, in the 'rois' pixi env (one run for all subjects)
+        from .rois import run as run_rois
+
+        return run_rois(settings, [s for s in (args.sub or []) if s != "all"] or None)
     if args.step == "flatmapsgroup":     # group flatmap figures (viz env); all subjects in the pycortex db
         from .flatmaps import render_group
 

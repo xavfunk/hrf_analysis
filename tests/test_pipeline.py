@@ -270,3 +270,54 @@ def test_group_without_region_targets(prepped):
     f = s["paths"]["output"] / "summary" / "sub-01" / "sub-01_task-HRF_desc-timecourses.tsv"
     assert pd.read_csv(f, sep="\t").columns.tolist()[:3] == ["stream", "sub", "ses"]
     run_group(s)   # must not raise
+
+
+def test_load_roi_sources_and_groups(tmp_path):
+    """masks.roi_sources (<source>:<name>, under paths.output) and masks.roi_groups (union, nested)."""
+    import nibabel as nib
+    import numpy as np
+
+    from hrf_analysis.masks import load_roi
+
+    aff = np.eye(4)
+    ref = nib.Nifti1Image(np.zeros((4, 4, 4), np.uint8), aff)
+    d = tmp_path / "rois" / "sub-01"
+    d.mkdir(parents=True)
+    for name, idx in (("A", 0), ("B", 1), ("C", 2)):
+        a = np.zeros((4, 4, 4), np.uint8)
+        a[idx] = 1
+        nib.Nifti1Image(a, aff).to_filename(d / f"sub-01_label-{name}_mask.nii.gz")
+    settings = {"paths": {"output": tmp_path, "rois": tmp_path / "none"}, "data": {"sub_zfill": 2},
+                "masks": {"roi_pattern": "{sub}_{roi}.nii.gz",
+                          "roi_sources": {"atl": "rois/{sub}/{sub}_label-{roi}_mask.nii.gz"},
+                          "roi_groups": {"AB": ["atl:A", "atl:B"], "ABC": ["AB", "atl:C"], "AX": ["atl:A", "atl:X"]}}}
+    assert load_roi(settings, "01", "atl:B", ref).sum() == 16
+    assert load_roi(settings, "01", "AB", ref).sum() == 32
+    assert load_roi(settings, "01", "ABC", ref).sum() == 48
+    assert load_roi(settings, "01", "AX", ref).sum() == 16          # missing member: warning, union of the rest
+    assert load_roi(settings, "01", "atl:X", ref) is None
+
+
+def test_threshold_topk_selector():
+    """threshold_topk: voxels >= thr, or the k best when fewer than k pass."""
+    import numpy as np
+
+    from hrf_analysis.targets import SELECTORS
+
+    class Ctx:
+        def __init__(self, metric):
+            self.masks = {"brain": np.ones(metric.shape, bool)}
+            self._m = metric
+
+        def named_mask(self, name):
+            return np.ones(self._m.shape, bool)
+
+        def metric_map(self, spec):
+            return self._m
+
+    m = np.linspace(0, 0.1, 1000).reshape(10, 10, 10)
+    sel = SELECTORS["threshold_topk"]
+    spec = {"name": "t", "roi": "R", "metric": "fir_cvr2", "thr": 0.025, "k": 100}
+    assert sel(spec, Ctx(m)).sum() == (m >= 0.025).sum()            # 750 pass -> threshold
+    out = sel({**spec, "thr": 0.099}, Ctx(m))                        # 10 pass -> top 100
+    assert out.sum() == 100 and m[out].min() >= np.sort(m.ravel())[-100]

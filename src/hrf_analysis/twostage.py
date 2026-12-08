@@ -206,7 +206,35 @@ def _design_for(reg_runs: list[np.ndarray], nuis: list[np.ndarray]):
     return Design(X, nc, run_idx, cols, np.array([]), nc)
 
 
-def run_twostage(settings: dict, sub, ses, overwrite: bool = False, sources=None) -> None:
+def nuisance_runs(settings: dict, sess: io.Session, sub, ses) -> list[np.ndarray]:
+    """Nuisance per run, as in the FIR stream (intercept, DCT drift, aCompCor; in-model; optional orthogonalisation
+    of the confounds against the canonical regressor)."""
+    from .confounds import canonical_regressor, dct_basis, load_confounds, orthogonalize
+
+    d, c = settings["data"], settings["confounds"]
+    confs = [load_confounds(settings, sub, ses, r) for r in sess.runs] if c.get("n_acompcor", 0) else None
+    nuis = []
+    for k, dm in enumerate(sess.designs):
+        n = dm.shape[0]
+        conf = confs[k] if confs is not None else np.zeros((n, 0))
+        if c.get("orthogonalize", "none") == "canonical":
+            conf = orthogonalize(conf, canonical_regressor(dm, d["tr"])[:, None])
+        nuis.append(np.column_stack([np.ones(n), dct_basis(n, d["tr"], c["highpass_hz"]), conf]))
+    return nuis
+
+
+def condition_setup(settings: dict) -> tuple[list[str], dict, dict]:
+    """Two-stage conditions (null conditions as a nominal event), their modelled pulses and true durations."""
+    d, ts = settings["data"], settings["twostage"]
+    null_s = ts.get("null_event_s", 0.05)
+    names = [n for n in condition_names(settings) if d["conditions"][n] or null_s]
+    pulses = {n: d["conditions"][n] or [[0.0, float(null_s)]] for n in names}
+    durations = {n: float(sum(p[1] for p in d["conditions"][n])) for n in names}
+    return names, pulses, durations
+
+
+def run_twostage(settings: dict, sub, ses, overwrite: bool = False, sources=None, regions_only: bool = False) -> None:
+    """``regions_only``: only the average_before region targets (regions table); voxel maps are left untouched."""
     from .confounds import canonical_regressor, dct_basis, load_confounds, orthogonalize
     from .fir import fit, load_session_data
     from .masks import load_session_masks
@@ -231,26 +259,22 @@ def run_twostage(settings: dict, sub, ses, overwrite: bool = False, sources=None
     ctx = Context(settings, sess.sub, sess.ses, sess.ref_img, masks)
     targets, _ = resolve_targets(ctx, aggregations=("average_before",))
 
-    # nuisance per run, as in the FIR stream (in-model; optional orthogonalisation against the canonical regressor)
-    confs = [load_confounds(settings, sub, ses, r) for r in sess.runs] if c.get("n_acompcor", 0) else None
-    nuis = []
-    for k, dm in enumerate(sess.designs):
-        n = dm.shape[0]
-        conf = confs[k] if confs is not None else np.zeros((n, 0))
-        if c.get("orthogonalize", "none") == "canonical":
-            conf = orthogonalize(conf, canonical_regressor(dm, d["tr"])[:, None])
-        nuis.append(np.column_stack([np.ones(n), dct_basis(n, d["tr"], c["highpass_hz"]), conf]))
+    nuis = nuisance_runs(settings, sess, sub, ses)
 
     y = None
     for source in sources:
         out_b = result_path(settings, "twostage", sub, ses, f"{source}betas")
-        if out_b.exists() and not overwrite:
+        if out_b.exists() and not overwrite and not regions_only:
             log.info("two-stage (%s) exists for %s %s, skipping (use --overwrite)", source, sub, ses)
             continue
         if y is None:
             y = np.vstack(load_session_data(settings, sess, brain))           # PSC, (T, n_brain)
         ids = hrf_ids(settings, sub, ses, source, brain, targets)
         bank = ids["bank"]
+        if regions_only:
+            _twostage_regions(settings, sub, ses, source, sess, y, brain, targets, ids, names, pulses, durations, dt,
+                              nuis)
+            continue
         V = y.shape[1]
         res = {k: np.full((len(names), V) if k == "betas" else V, np.nan, np.float32) for k in ("betas", "r2", "cvr2")}
         groups = np.unique(ids["vox"])
@@ -281,19 +305,29 @@ def run_twostage(settings: dict, sub, ses, overwrite: bool = False, sources=None
         log.info("two-stage (%s) %s %s: median r2 %.3f, median cvr2 %.3f", source, sub, ses,
                  np.nanmedian(res["r2"]), np.nanmedian(res["cvr2"]))
 
-        if targets:
-            y_reg = average_timeseries(y, brain, targets)
-            rows = []
-            for j, t in enumerate(targets):
-                g = ids["regions"][t.name]
-                design = _design_for(condition_regressors(sess, settings, bank[g], names, pulses, dt), nuis)
-                r = fit(design, y_reg[:, [j]])
-                folds = r["fold_betas"]
-                for k, cname in enumerate(names):
-                    fb = folds[:, k, 0] if folds is not None else np.array([np.nan])
-                    rows.append({"target": t.name, "condition": cname, "n_voxels": t.n_voxels, "hrf_id": g + 1,
-                                 "beta": float(r["betas"][k, 0]), "beta_loro_sd": float(np.std(fb, ddof=1))
-                                 if len(fb) > 1 else np.nan, "duration_s": durations[cname],
-                                 "r2": float(r["r2"][0]), "cvr2": float(r["cvr2"][0])})
-            pd.DataFrame(rows).to_csv(result_path(settings, "twostage", sub, ses, f"{source}regions", "tsv"),
-                                      sep="\t", index=False)
+        _twostage_regions(settings, sub, ses, source, sess, y, brain, targets, ids, names, pulses, durations, dt,
+                          nuis)
+
+
+def _twostage_regions(settings, sub, ses, source, sess, y, brain, targets, ids, names, pulses, durations, dt, nuis):
+    """Fixed-HRF GLM of each average_before region target (shape fitted to the region-mean FIR) -> regions table."""
+    from .fir import fit
+    from .targets import average_timeseries
+
+    bank = ids["bank"]
+    if targets:
+        y_reg = average_timeseries(y, brain, targets)
+        rows = []
+        for j, t in enumerate(targets):
+            g = ids["regions"][t.name]
+            design = _design_for(condition_regressors(sess, settings, bank[g], names, pulses, dt), nuis)
+            r = fit(design, y_reg[:, [j]])
+            folds = r["fold_betas"]
+            for k, cname in enumerate(names):
+                fb = folds[:, k, 0] if folds is not None else np.array([np.nan])
+                rows.append({"target": t.name, "condition": cname, "n_voxels": t.n_voxels, "hrf_id": g + 1,
+                             "beta": float(r["betas"][k, 0]), "beta_loro_sd": float(np.std(fb, ddof=1))
+                             if len(fb) > 1 else np.nan, "duration_s": durations[cname],
+                             "r2": float(r["r2"][0]), "cvr2": float(r["cvr2"][0])})
+        pd.DataFrame(rows).to_csv(result_path(settings, "twostage", sub, ses, f"{source}regions", "tsv"),
+                                  sep="\t", index=False)

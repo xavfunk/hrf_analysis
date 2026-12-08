@@ -61,6 +61,11 @@ tasks:
     slurm: {steps: {fir: {time: "02:00:00", mem: 40G, cpus: 2}, glmsingle: {time: "04:00:00", mem: 56G, cpus: 2},
                     twostage: {time: "02:00:00", mem: 40G, cpus: 2}}}
     # CTS voxels are selected on the HRF task of the same session (independent data, no double dipping)
+    # 3 x 3 ROI figures (group step: modeled responses and CTS-model fits per method; roiseries step: region time
+    # series per run with model predictions)
+    roi_grids:
+      - {name: wang, title: "Wang ROIs, HRF cvR2 >= 0.025 (min. 50 voxels)", targets: [V1_before, V2_before, V3_before, hV4_before, V3AB_before, LO_before, TO_before, VO_before, IPS_before]}
+      - {name: wanglv, title: "Wang ROIs, HRF cvR2 >= 0.025 (min. 50 voxels), local vein exclusion", targets: [V1lv_before, V2lv_before, V3lv_before, hV4lv_before, V3ABlv_before, LOlv_before, TOlv_before, VOlv_before, IPSlv_before]}
     targets:
       - {name: brain_vox,       selection: all_in_mask, mask: brain, aggregation: voxel}
     #  - {name: cortex_after,    selection: roi, roi: FScortexGM, aggregation: average_after}
@@ -74,6 +79,26 @@ tasks:
       - {name: hrf500fix_after,    selection: roi_topk, roi: FScortexGM, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, k: 500, aggregation: average_after}
       - {name: hrf500lvfix_before, selection: roi_topk, roi: FScortexGM, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, k: 500, exclude_low_intensity: 20, low_intensity_reference: local, low_intensity_source: all_sessions, aggregation: average_before}
       - {name: hrf500lvfix_after,  selection: roi_topk, roi: FScortexGM, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, k: 500, exclude_low_intensity: 20, low_intensity_reference: local, low_intensity_source: all_sessions, aggregation: average_after}
+      # Wang et al. (2015) ROIs (masks.roi_groups): voxels with session-average HRF-task FIR cvR2 >= 0.025, or the
+      # 50 best if fewer pass; region-average time series (average_before). 'lv': local vein exclusion first.
+      - {name: V1_before, selection: threshold_topk, roi: V1, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, aggregation: average_before}
+      - {name: V2_before, selection: threshold_topk, roi: V2, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, aggregation: average_before}
+      - {name: V3_before, selection: threshold_topk, roi: V3, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, aggregation: average_before}
+      - {name: hV4_before, selection: threshold_topk, roi: hV4, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, aggregation: average_before}
+      - {name: V3AB_before, selection: threshold_topk, roi: V3AB, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, aggregation: average_before}
+      - {name: LO_before, selection: threshold_topk, roi: LO, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, aggregation: average_before}
+      - {name: TO_before, selection: threshold_topk, roi: TO, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, aggregation: average_before}
+      - {name: VO_before, selection: threshold_topk, roi: VO, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, aggregation: average_before}
+      - {name: IPS_before, selection: threshold_topk, roi: IPS, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, aggregation: average_before}
+      - {name: V1lv_before, selection: threshold_topk, roi: V1, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, exclude_low_intensity: 20, low_intensity_reference: local, low_intensity_source: all_sessions, aggregation: average_before}
+      - {name: V2lv_before, selection: threshold_topk, roi: V2, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, exclude_low_intensity: 20, low_intensity_reference: local, low_intensity_source: all_sessions, aggregation: average_before}
+      - {name: V3lv_before, selection: threshold_topk, roi: V3, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, exclude_low_intensity: 20, low_intensity_reference: local, low_intensity_source: all_sessions, aggregation: average_before}
+      - {name: hV4lv_before, selection: threshold_topk, roi: hV4, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, exclude_low_intensity: 20, low_intensity_reference: local, low_intensity_source: all_sessions, aggregation: average_before}
+      - {name: V3ABlv_before, selection: threshold_topk, roi: V3AB, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, exclude_low_intensity: 20, low_intensity_reference: local, low_intensity_source: all_sessions, aggregation: average_before}
+      - {name: LOlv_before, selection: threshold_topk, roi: LO, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, exclude_low_intensity: 20, low_intensity_reference: local, low_intensity_source: all_sessions, aggregation: average_before}
+      - {name: TOlv_before, selection: threshold_topk, roi: TO, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, exclude_low_intensity: 20, low_intensity_reference: local, low_intensity_source: all_sessions, aggregation: average_before}
+      - {name: VOlv_before, selection: threshold_topk, roi: VO, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, exclude_low_intensity: 20, low_intensity_reference: local, low_intensity_source: all_sessions, aggregation: average_before}
+      - {name: IPSlv_before, selection: threshold_topk, roi: IPS, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, exclude_low_intensity: 20, low_intensity_reference: local, low_intensity_source: all_sessions, aggregation: average_before}
 
 # GLMsingle on HRF + CTS runs of a session in one fit (pseudo-task name below). One stimulus duration for all
 # conditions: a compromise between CTS (17-800 ms) and HRF (1.6 s) trials.
@@ -136,10 +161,18 @@ durationmaps:
     n: 2.0                          # exponent: a number = fixed (as in Zhou's CTS code); [lo, hi] = free, n_n grid
                                     # points (n and sigma trade off: free n is poorly recovered at voxel-level noise)
     n_n: 13
-    tau_range_ms: [5, 1500]         # IRF time constant grid (log-spaced; strong compression needs long tau)
+    grid_spacing: log               # log | linear
+    tau_range_ms: [5, 1500]         # IRF time constant grid (strong compression needs long tau)
     n_tau: 35
-    sigma_range: [1.0e-6, 1.0]      # semi-saturation constant grid (log-spaced; L <= 1 for a sustained stimulus)
+    sigma_range: [1.0e-6, 1.0]      # semi-saturation constant grid (L <= 1 for a sustained stimulus)
     n_sigma: 61
+    # Zhou et al. (2018) grid stage (10 x 10 combinations, equal steps, n = 2 fixed); too coarse for these data
+    # without their subsequent non-linear refinement (sub-19: 84 % of voxels at the lowest sigma):
+    # grid_spacing: linear
+    # tau_range_ms: [1, 1000]       # 1e-3 to 1 s
+    # n_tau: 10
+    # sigma_range: [0.001, 0.5]
+    # n_sigma: 10
     omega: 0.0                      # weight of the delayed transient IRF term (Zhou et al. 2019); 0 = Zhou 2018
     include_isi: true               # fit isi_64 (two 133 ms pulses) together with the single pulses
     dt_ms: 1.0
@@ -156,6 +189,13 @@ flatmaps:
   curvature_contrast: 0.28
   add_to_overlays: false            # true: also add each map as an image layer (img_<name>) to the subject's overlays.svg
   overlay_replace: false            # true: replace existing img_<name> layers (false: skip them)
+  roi_overview:                     # step flatmapsgroup: every subject's ROIs (outlines + labels) on its HRF cvR2
+    enabled: true
+    rois: [V1, V2, V3, hV4, V3AB, LO, TO, VO, IPS]   # names as in masks.roi_groups / roi_sources (rois step)
+    thr: 0.025                      # HRF-task FIR cvR2 (mean over sessions) shown from here (the ROI targets' threshold)
+    vmax: 0.4
+    columns: 3
+    tile_height: 1024
   group:                            # group figures (step flatmapsgroup): rows = subjects, columns = maps (by name,
                                     # as expanded in maps below); colour limits shared per column
     tile_height: 1024               # flatmap render height per tile (px)
@@ -242,6 +282,18 @@ flatmaps:
     - {name: "CTS delta model tau log10 ms {dose_contrast}", task: CTS, file: "durationmaps/{sub}/{sub}_task-CTS_dose-{dose}_desc-twostagefirPeakZhouTau.nii.gz", dose_contrasts: [[10 mg, placebo], [5 mg, placebo], [10 mg, 5 mg]], transform: log10, mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: RdBu_r, vmin: -1.0, vmax: 1.0}
     - {name: "CTS delta model sigma log10 {dose_contrast}", task: CTS, file: "durationmaps/{sub}/{sub}_task-CTS_dose-{dose}_desc-twostagefirPeakZhouSigma.nii.gz", dose_contrasts: [[10 mg, placebo], [5 mg, placebo], [10 mg, 5 mg]], transform: log10, mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: RdBu_r, vmin: -1.5, vmax: 1.5}
 
+# Atlas ROIs in each subject's BOLD space (step rois, pixi env 'rois'; aot_rois toolchain from ../aot_roi):
+# fsaverage atlas -> subject surface (mri_surf2surf) -> masks on the BOLD reference grid (mri_label2vol).
+rois:
+  atlases: [wang_2015]              # fsaverage .annot atlases in atlas_dir (see src/hrf_analysis/rois.py)
+  atlas_dir: resources/atlases      # relative to the repo
+  freesurfer_home: null                # null: $FREESURFER_HOME (e.g. module load freesurfer in slurm.extra_lines)
+  reference_pattern: "{sub}/fiducial/res-{res}/{sub}_FScortexGM_T2BM_crop_resampled.nii.gz"   # under paths.rois, on the BOLD grid
+  cons: [strict, balanced, liberal] # ribbon coverage levels written (strict: narrow, liberal: full ribbon)
+  cons_default: balanced
+  output: rois                      # under paths.output
+  workers: 1
+
 masks:
   method: python                    # python | freesurfer_cli (needs mri_binarize / mri_convert on PATH)
   erode: 3                          # erosion iterations of the WM+CSF mask (in FreeSurfer 1 mm space, as in prf_analysis)
@@ -254,6 +306,22 @@ masks:
   # {sub} = sub-XX, {roi} = ROI name. Missing ROIs are skipped with a warning.
   #roi_pattern: "{sub}/{sub}_space-T1w_res-1p25mm_roi-{roi}_mask.nii.gz" # eventually for actual rois
   roi_pattern: "{sub}/fiducial/res-1p25mm/{sub}_{roi}_T2BM_crop_resampled.nii.gz" # fiducial, for now
+  # ROIs from other sources (patterns under paths.output; use as roi: <source>:<name>, e.g. wang:V1v), and groups
+  # (union of member ROIs; use as roi: V1). Wang et al. (2015) masks come from the rois step (pixi run -e rois hrf rois).
+  roi_sources:
+    wang: "rois/{sub}/fsnative_volume/atlas-wang_2015/res-1p25mm/cons-balanced/{sub}_atlas-wang_2015_label-{roi}_res-1p25mm_cons-balanced_mask.nii.gz"
+  roi_groups:
+    V1: [wang:V1v, wang:V1d]
+    V2: [wang:V2v, wang:V2d]
+    V3: [wang:V3v, wang:V3d]
+    EVC: [V1, V2, V3]                 # groups may contain groups
+    hV4: [wang:hV4]
+    VO: [wang:VO1, wang:VO2]
+    PHC: [wang:PHC1, wang:PHC2]
+    LO: [wang:LO1, wang:LO2]
+    TO: [wang:TO1, wang:TO2]          # MT complex
+    V3AB: [wang:V3A, wang:V3B]
+    IPS: [wang:IPS0, wang:IPS1, wang:IPS2, wang:IPS3, wang:IPS4, wang:IPS5]
 
 
 confounds:
@@ -349,12 +417,14 @@ slurm:
     glmsingle: {time: "01:00:00", mem: 24G, cpus: 2}   # sub-19 local: ~6.5 min/session, 10.8 GB, ~1 core
     twostage:  {time: "01:00:00", mem: 24G, cpus: 2}
     summarize: {time: "00:30:00", mem: 16G, cpus: 1}
-    group:     {time: "00:30:00", mem: 8G,  cpus: 1}
+    group:     {time: "02:00:00", mem: 16G, cpus: 1}   # ~27 CTS targets x many figures + ROI grids
     durationfigs: {time: "00:30:00", mem: 8G, cpus: 1}
     glmsr2masks: {time: "00:30:00", mem: 8G, cpus: 1}
     firr2masks: {time: "00:30:00", mem: 8G, cpus: 1}
     twostager2masks: {time: "00:30:00", mem: 8G, cpus: 1}
     flatmaps:  {time: "01:00:00", mem: 16G, cpus: 1}
     flatmapsgroup: {time: "01:00:00", mem: 16G, cpus: 1}
+    rois: {time: "04:00:00", mem: 8G, cpus: 2}       # one job, all subjects (~1-2 min per subject)
+    roiseries: {time: "01:00:00", mem: 24G, cpus: 1}  # per subject: region time series figures (CTS)
     simcheck:  {time: "01:00:00", mem: 16G, cpus: 1}
     durationmaps: {time: "01:00:00", mem: 24G, cpus: 1}

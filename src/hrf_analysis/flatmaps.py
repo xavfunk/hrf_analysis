@@ -332,8 +332,12 @@ def render_group(settings: dict, subs=None) -> list:
     maps = {name: (spec, ct, ds, dp) for name, spec, ct, ds, dp in iter_maps(settings)}
     out_root = out_dir(settings, "figures") / "group"
     out_root.mkdir(parents=True, exist_ok=True)
-    tile_h = int(g.get("tile_height", 400))
     written = []
+    if (settings["masks"].get("roi_sources") and (c.get("roi_overview") or {}).get("enabled", True)):
+        ov = render_roi_overview(settings, subs, cortex, out_root)
+        if ov is not None:
+            written.append(ov)
+    tile_h = int(g.get("tile_height", 400))
     for figspec in g.get("figures", []):
         cols = [m for m in figspec["maps"] if m in maps]
         for m in set(figspec["maps"]) - set(cols):
@@ -423,3 +427,110 @@ def main(argv=None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def _roi_volume(settings: dict, sub: str, roi: str, cache: dict) -> np.ndarray | None:
+    """ROI mask from masks.roi_sources / masks.roi_groups (no pandas / nilearn: viz environment)."""
+    if roi in cache:
+        return cache[roi]
+    m = settings["masks"]
+    groups = m.get("roi_groups") or {}
+    out = None
+    if roi in groups:
+        parts = [p for p in (_roi_volume(settings, sub, r, cache) for r in groups[roi]) if p is not None]
+        out = np.logical_or.reduce(parts) if parts else None
+    elif ":" in roi:
+        src, name = roi.split(":", 1)
+        pat = (m.get("roi_sources") or {}).get(src)
+        p = settings["paths"]["output"] / pat.format(sub=sub, roi=name) if pat else None
+        if p is not None and p.exists():
+            out = np.asanyarray(nib.load(p).dataobj) > 0
+    cache[roi] = out
+    return out
+
+
+def render_roi_overview(settings: dict, subs: list, cortex, out_root: Path) -> Path | None:
+    """All subjects' ROIs (flatmaps.roi_overview.rois, outlines + labels) on their HRF-task FIR cvR2 flatmap."""
+    import matplotlib.pyplot as plt
+    from matplotlib.cm import ScalarMappable
+    from matplotlib.colors import Normalize
+    from scipy import ndimage
+
+    c = settings["flatmaps"]
+    o = c.get("roi_overview") or {}
+    if not o.get("enabled", True):
+        return None
+    rois = o.get("rois", ["V1", "V2", "V3", "hV4", "V3AB", "LO", "TO", "VO", "IPS"])
+    thr, vmax = float(o.get("thr", 0.025)), float(o.get("vmax", 0.4))
+    height = int(o.get("tile_height", 1024))
+    tiles = []
+    for sub in subs:
+        data, _ = _load_combined(settings, sub, o.get("file", "fir/{sub}/{ses}/{sub}_{ses}_task-HRF_desc-cvr2.nii.gz"),
+                                 o.get("task", "HRF"))
+        if data is None:
+            log.warning("ROI overview: no HRF cvR2 for %s, left out", sub)
+            continue
+        cache = {}
+        lab = np.zeros(data.shape, np.float32)
+        found = []
+        for k, r in enumerate(rois, start=1):
+            m = _roi_volume(settings, sub, r, cache)
+            if m is not None:
+                lab[m & (lab == 0)] = k
+                found.append(r)
+        if not found:
+            log.warning("ROI overview: no ROI masks for %s (run the rois step), left out", sub)
+            continue
+        xfm = ensure_transform(cortex, settings, sub)
+        v = cortex.Volume(np.where(np.nan_to_num(data, nan=-1) >= thr, data, np.nan).T.astype(np.float32), sub, xfm,
+                          cmap=o.get("cmap", "hot"), vmin=thr, vmax=vmax)
+        fig = _flat_figure(cortex, v, c, colorbar=False, height=height)
+        ax = fig.axes[0]
+        lv = cortex.Volume(np.where(lab > 0, lab, np.nan).T, sub, xfm, vmin=0, vmax=len(rois))
+        img, ext = cortex.quickflat.make_flatmap_image(lv, height=height, sampler="nearest")
+        img = np.nan_to_num(np.asarray(img, float), nan=0).round()
+        ys, xs = np.linspace(ext[3], ext[2], img.shape[0]), np.linspace(ext[0], ext[1], img.shape[1])
+        for k, name in enumerate(rois, start=1):
+            mk = img == k
+            if not mk.any():
+                continue
+            ax.contour(xs, ys, mk.astype(float), levels=[0.5], colors=o.get("outline_color", "deepskyblue"),
+                       linewidths=1.0)
+            comp, n = ndimage.label(mk)
+            sizes = ndimage.sum(mk, comp, range(1, n + 1))
+            for ci in np.argsort(sizes)[::-1][:2]:          # one label per hemisphere (largest pieces)
+                if sizes[ci] < 0.15 * sizes.max():
+                    continue
+                cy, cx = ndimage.center_of_mass(comp == ci + 1)
+                ax.text(np.interp(cx, np.arange(len(xs)), xs), np.interp(cy, np.arange(len(ys)), ys), name,
+                        color="white", fontsize=int(o.get("label_size", 12)), fontweight="bold", ha="center",
+                        va="center", bbox=dict(boxstyle="round,pad=0.12", fc="black", alpha=0.55, lw=0))
+        tiles.append((sub, _fig_to_array(fig)))
+        plt.close(fig)
+        log.info("ROI overview: %s (%d ROIs)", sub, len(found))
+    if not tiles:
+        return None
+    ncol = min(int(o.get("columns", 3)), len(tiles))
+    nrow = int(np.ceil(len(tiles) / ncol))
+    h, w = tiles[0][1].shape[:2]
+    tw = float(o.get("tile_width_in", 7.0))
+    fig, axes = plt.subplots(nrow, ncol, figsize=(tw * ncol, tw * h / w * nrow + 2.0), squeeze=False)
+    for ax in axes.flat:
+        ax.axis("off")
+    for ax, (sub, im) in zip(axes.flat, tiles):
+        ax.imshow(im)
+        ax.set_title(sub, fontsize=12)
+    fig.subplots_adjust(left=0.01, right=0.99, top=1 - 0.9 / fig.get_size_inches()[1],
+                        bottom=1.0 / fig.get_size_inches()[1], wspace=0.02, hspace=0.08)
+    cax = fig.add_axes([0.3, 0.45 / fig.get_size_inches()[1], 0.4, 0.15 / fig.get_size_inches()[1]])
+    cb = fig.colorbar(ScalarMappable(norm=Normalize(thr, vmax), cmap=o.get("cmap", "hot")), cax=cax,
+                      orientation="horizontal")
+    cb.set_label(f"HRF-task FIR cvR2 (mean over sessions, >= {thr})", fontsize=10)
+    cons = (settings.get("rois") or {}).get("cons_default", "balanced")
+    fig.suptitle(f"Wang et al. (2015) ROIs ({cons} masks) on HRF-task FIR cvR2\n(n = {len(tiles)})", fontsize=13,
+                 y=1 - 0.1 / fig.get_size_inches()[1], va="top")
+    out = out_root / "group_flatmaps_ROIs_HRFcvR2.png"
+    fig.savefig(out, dpi=int(o.get("dpi", 150)), facecolor="white", bbox_inches="tight")
+    plt.close(fig)
+    log.info("ROI overview (%d subjects) -> %s", len(tiles), out)
+    return out

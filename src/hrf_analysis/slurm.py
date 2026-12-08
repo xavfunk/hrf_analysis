@@ -28,7 +28,7 @@ TEMPLATE = REPO_ROOT / "slurm" / "job.sh.tmpl"
 
 
 def _tasks(settings, step, args) -> list[str]:
-    if step in ("group", "durationfigs", "flatmapsgroup"):
+    if step in ("group", "durationfigs", "flatmapsgroup", "rois"):
         return ["all"]          # single task; --sub is ignored by the group step
     if step in PER_SUBJECT:
         return discover_subjects(settings, args.sub)
@@ -70,6 +70,10 @@ def write_job(settings, step, args, extra: str = "", label: str | None = None, t
     cli_args = [f"--task {settings['data']['task']}"] + [f"--set {shlex.quote(o)}" for o in args.overrides]
     if getattr(args, "overwrite", False):
         cli_args.append("--overwrite")
+    if getattr(args, "regions_only", False):
+        if step not in ("glmsingle", "twostage"):
+            raise SystemExit("--regions-only only applies to the glmsingle and twostage steps")
+        cli_args.append("--regions-only")
     if getattr(args, "skip_voxel", False):
         if step != "fir":
             raise SystemExit("--skip-voxel only applies to the fir step")
@@ -78,7 +82,7 @@ def write_job(settings, step, args, extra: str = "", label: str | None = None, t
         if e:
             cli_args.append(e)
     script = TEMPLATE.read_text().format(
-        step=step, pixi_env=" -e viz" if step in VIZ_STEPS else "",
+        step=step, pixi_env=f" -e {STEP_ENV[step]}" if step in STEP_ENV else "",
         jobname=f"{label}-{settings['data']['task']}", time=res["time"], mem=res["mem"], cpus=res["cpus"], last=len(tasks) - 1, logdir=logdir,
         sbatch_extra="\n".join(sbatch_extra), extra_lines="\n".join(sl.get("extra_lines") or []),
         taskfile=taskfile, repo=REPO_ROOT, settings=settings["_source"], args=" ".join(cli_args))
@@ -106,6 +110,7 @@ def sbatch(job: Path, after: str | None, dry_run: bool) -> str | None:
 
 
 VIZ_STEPS = ("flatmaps", "flatmapsgroup")
+STEP_ENV = {"flatmaps": "viz", "flatmapsgroup": "viz", "rois": "rois"}      # pixi environment per step
 
 
 def ensure_env(env: str, dry_run: bool) -> None:
@@ -124,7 +129,7 @@ def ensure_env(env: str, dry_run: bool) -> None:
 
 def submit(settings: dict, args) -> None:
     steps = ["pipeline"] if args.what == "pipeline" else [args.what]
-    ensure_env("viz" if any(s in VIZ_STEPS for s in steps) else "default", args.dry_run)
+    ensure_env(STEP_ENV.get(steps[0], "default"), args.dry_run)
     if args.what != "pipeline":
         job, n = write_job(settings, args.what, args)
         print(f"{job} ({n} tasks)")

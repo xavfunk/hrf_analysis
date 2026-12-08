@@ -131,8 +131,9 @@ def zhou_bank(pulse_sets: list, cfg: dict) -> tuple[np.ndarray, np.ndarray]:
     for c, ps in enumerate(pulse_sets):
         for on, du in ps:
             add_box(stim[c], on, on + du, dt)
-    taus = np.geomspace(*np.asarray(z.get("tau_range_ms", [5, 400])) / 1000, int(z.get("n_tau", 25)))
-    sigmas = np.geomspace(*z.get("sigma_range", [1e-3, 1.0]), int(z.get("n_sigma", 31)))
+    space = np.linspace if z.get("grid_spacing", "log") == "linear" else np.geomspace
+    taus = space(*np.asarray(z.get("tau_range_ms", [5, 400]), float) / 1000, int(z.get("n_tau", 25)))
+    sigmas = space(*np.asarray(z.get("sigma_range", [1e-3, 1.0]), float), int(z.get("n_sigma", 31)))
     nz = z.get("n", [1.0, 4.0])
     ns = np.array([float(nz)]) if np.isscalar(nz) else np.linspace(*nz, int(z.get("n_n", 13)))
     omega = float(z.get("omega", 0.0))
