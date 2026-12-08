@@ -91,6 +91,8 @@ twostage:
   target_task: CTS
   sources: [glmsingle, fir]
   dt: 0.05                         # s, resolution of the convolution
+  null_event_s: 0.05               # conditions without pulses (dur_0) modelled as a nominal event of this length at
+                                   # trial onset (gain = response to the empty trial); null = leave them out
   fir_fit_r2_min: 0.0              # voxels whose double-gamma fit to the FIR is worse fall back to the ROI/brain median HRF
   r2mask_metric: cvr2              # twostager2masks step: cvr2 (cross-validated) | r2 (in-sample)
   r2mask_thr: 0.02                 # ... masks of voxels with the metric above this (fraction)
@@ -109,6 +111,8 @@ simcheck:
 durationmaps:
   source: twostage_fir              # twostage_fir | twostage_glmsingle | glmsingle | glmsingle_joint
   measure: peak                     # peak | auc (two-stage sources)
+  include_null: true                # null trial (dur_0) as a d = 0 point in the power-law / CTS-model fits (voxel
+                                    # maps and group): measured for FIR / two-stage, 0 for GLMsingle (not modelled)
   mu_range_ms: [4, 2100]            # grid for preferred duration: ~2 octaves beyond the tested 17-533 ms
   n_mu: 41
   sigma_range: [0.2, 3.0]           # tuning width, natural-log units
@@ -127,6 +131,19 @@ durationmaps:
                                     # (number: +-value; [vmin, vmax]; missing: +-98th percentile of |differences|)
   dose_contrasts: null              # [[a, b], ...] -> maps of a - b for n and A; null: every dose vs placebo, then
                                     # the remaining pairs (10 mg - placebo, 5 mg - placebo, 10 mg - 5 mg)
+  zhou:                             # compressive temporal summation model (Zhou et al. 2018), fitted per voxel
+    enabled: true
+    n: 2.0                          # exponent: a number = fixed (as in Zhou's CTS code); [lo, hi] = free, n_n grid
+                                    # points (n and sigma trade off: free n is poorly recovered at voxel-level noise)
+    n_n: 13
+    tau_range_ms: [5, 1500]         # IRF time constant grid (log-spaced; strong compression needs long tau)
+    n_tau: 35
+    sigma_range: [1.0e-6, 1.0]      # semi-saturation constant grid (log-spaced; L <= 1 for a sustained stimulus)
+    n_sigma: 61
+    omega: 0.0                      # weight of the delayed transient IRF term (Zhou et al. 2019); 0 = Zhou 2018
+    include_isi: true               # fit isi_64 (two 133 ms pulses) together with the single pulses
+    dt_ms: 1.0
+    irf_length_s: 5.0
   plots: true
 
 # Flatmaps with pycortex (pixi run -e viz hrf flatmaps --sub XX). file: relative to paths.output; {ses} files are
@@ -163,6 +180,12 @@ flatmaps:
       - name: DurationPreference_differences
         title: "CTS duration preference, dose differences (log-Gaussian fit)"
         maps: ["CTS two-stage cvR2", "CTS R2 log-Gaussian minus power law", "CTS delta preferred duration log10 ms 10 mg - placebo", "CTS delta preferred duration log10 ms 5 mg - placebo", "CTS delta preferred duration log10 ms 10 mg - 5 mg", "CTS delta tuning width sigma 10 mg - placebo", "CTS delta tuning width sigma 5 mg - placebo", "CTS delta tuning width sigma 10 mg - 5 mg"]
+      - name: CTSmodel_doses
+        title: "Compressive temporal summation model (Zhou et al. 2018) per dose"
+        maps: ["CTS two-stage cvR2", "CTS model R2 placebo", "CTS model R2 5 mg", "CTS model R2 10 mg", "CTS model tau log10 ms placebo", "CTS model tau log10 ms 5 mg", "CTS model tau log10 ms 10 mg", "CTS model sigma log10 placebo", "CTS model sigma log10 5 mg", "CTS model sigma log10 10 mg"]
+      - name: CTSmodel_differences
+        title: "Compressive temporal summation model (Zhou et al. 2018), dose differences"
+        maps: ["CTS two-stage cvR2", "CTS model R2", "CTS delta model tau log10 ms 10 mg - placebo", "CTS delta model tau log10 ms 5 mg - placebo", "CTS delta model tau log10 ms 10 mg - 5 mg", "CTS delta model sigma log10 10 mg - placebo", "CTS delta model sigma log10 5 mg - placebo", "CTS delta model sigma log10 10 mg - 5 mg"]
   # Keys: file / mask.file relative to paths.output; {ses} = averaged over sessions (of a dose when {dose}/doses given);
   #   doses: one map per dose; dose_contrasts: [[a, b], ...] one map of (dose a) - (dose b) per pair ({dose_contrast} in name);
   #   mask.ignore_dose: true = mask averaged over ALL sessions (joint selection across doses / contrasts).
@@ -208,6 +231,15 @@ flatmaps:
     - {name: "CTS tuning width sigma {dose}", task: CTS, file: "durationmaps/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-twostagefirPeakGaussSigma.nii.gz", doses: [placebo, 5 mg, 10 mg], mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: viridis, vmin: 0.2, vmax: 3.0}
     - {name: "CTS delta preferred duration log10 ms {dose_contrast}", task: CTS, file: "durationmaps/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-twostagefirPeakGaussMu.nii.gz", dose_contrasts: [[10 mg, placebo], [5 mg, placebo], [10 mg, 5 mg]], transform: log10, mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: RdBu_r, vmin: -1.0, vmax: 1.0}
     - {name: "CTS delta tuning width sigma {dose_contrast}", task: CTS, file: "durationmaps/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-twostagefirPeakGaussSigma.nii.gz", dose_contrasts: [[10 mg, placebo], [5 mg, placebo], [10 mg, 5 mg]], mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: RdBu_r, vmin: -1.5, vmax: 1.5}
+    # compressive temporal summation model (Zhou et al. 2018; durationmaps.zhou), joint CTS mask
+    - {name: "CTS model R2", task: CTS, file: "durationmaps/{sub}/{sub}_task-CTS_ses-avg_desc-twostagefirPeakZhouR2.nii.gz", mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: hot, vmin: 0.0, vmax: 1.0}
+    - {name: "CTS model tau log10 ms", task: CTS, file: "durationmaps/{sub}/{sub}_task-CTS_ses-avg_desc-twostagefirPeakZhouTau.nii.gz", transform: log10, mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: viridis, vmin: 1.5, vmax: 3.2}
+    - {name: "CTS model sigma log10", task: CTS, file: "durationmaps/{sub}/{sub}_task-CTS_ses-avg_desc-twostagefirPeakZhouSigma.nii.gz", transform: log10, mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: magma, vmin: -4.5, vmax: -1.0}
+    - {name: "CTS model R2 {dose}", task: CTS, file: "durationmaps/{sub}/{sub}_task-CTS_dose-{dose}_desc-twostagefirPeakZhouR2.nii.gz", doses: [placebo, 5 mg, 10 mg], mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: hot, vmin: 0.0, vmax: 1.0}
+    - {name: "CTS model tau log10 ms {dose}", task: CTS, file: "durationmaps/{sub}/{sub}_task-CTS_dose-{dose}_desc-twostagefirPeakZhouTau.nii.gz", doses: [placebo, 5 mg, 10 mg], transform: log10, mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: viridis, vmin: 1.5, vmax: 3.2}
+    - {name: "CTS model sigma log10 {dose}", task: CTS, file: "durationmaps/{sub}/{sub}_task-CTS_dose-{dose}_desc-twostagefirPeakZhouSigma.nii.gz", doses: [placebo, 5 mg, 10 mg], transform: log10, mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: magma, vmin: -4.5, vmax: -1.0}
+    - {name: "CTS delta model tau log10 ms {dose_contrast}", task: CTS, file: "durationmaps/{sub}/{sub}_task-CTS_dose-{dose}_desc-twostagefirPeakZhouTau.nii.gz", dose_contrasts: [[10 mg, placebo], [5 mg, placebo], [10 mg, 5 mg]], transform: log10, mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: RdBu_r, vmin: -1.0, vmax: 1.0}
+    - {name: "CTS delta model sigma log10 {dose_contrast}", task: CTS, file: "durationmaps/{sub}/{sub}_task-CTS_dose-{dose}_desc-twostagefirPeakZhouSigma.nii.gz", dose_contrasts: [[10 mg, placebo], [5 mg, placebo], [10 mg, 5 mg]], transform: log10, mask: {file: "twostage/{sub}/{ses}/{sub}_{ses}_task-CTS_desc-fircvr2.nii.gz", thr: 0.025, ignore_dose: true}, cmap: RdBu_r, vmin: -1.5, vmax: 1.5}
 
 masks:
   method: python                    # python | freesurfer_cli (needs mri_binarize / mri_convert on PATH)

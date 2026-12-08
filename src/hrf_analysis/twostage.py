@@ -8,7 +8,8 @@ Stage 1, the HRF of each voxel, as an impulse response h (unit integral), from o
   peak delay, dispersion and undershoot ratio (correlation, amplitude free). Voxels whose best fit has
   r^2 < ``twostage.fir_fit_r2_min`` get the most common shape of the well-fit voxels.
 
-Stage 2: for every condition, the event's actual pulses (``tasks.<task>.conditions``, e.g. two 133 ms pulses for
+Stage 2: for every condition, the event's actual pulses (conditions without pulses, e.g. the null trial dur_0: a
+nominal ``twostage.null_event_s`` event at trial onset) (``tasks.<task>.conditions``, e.g. two 133 ms pulses for
 isi_64) are convolved with h and sampled at the volumes. With the same nuisance model as FIR (per-run intercept,
 DCT drift, aCompCor), OLS gives one gain per condition. Voxels are grouped by HRF shape so each group shares a
 design. R2 / LORO-cvR2 as in the FIR stream (partial, beyond nuisance).
@@ -216,9 +217,13 @@ def run_twostage(settings: dict, sub, ses, overwrite: bool = False, sources=None
         raise ValueError(f"twostage runs on task {ts['target_task']} (use --task {ts['target_task']})")
     sources = sources or ts["sources"]
     dt = ts["dt"]
-    names = [n for n in condition_names(settings) if d["conditions"][n]]        # conditions with pulses (no dur_0)
-    pulses = {n: d["conditions"][n] for n in names}
-    durations = {n: float(sum(p[1] for p in pulses[n])) for n in names}
+    null_s = ts.get("null_event_s", 0.05)
+    names = [n for n in condition_names(settings) if d["conditions"][n] or null_s]
+    # conditions without pulses (dur_0, null trials) are modelled as a short nominal event at trial onset
+    # (twostage.null_event_s; null = leave them out): their gain measures any response to the empty trial
+    pulses = {n: d["conditions"][n] or [[0.0, float(null_s)]] for n in names}
+    null_conds = [n for n in names if not d["conditions"][n]]
+    durations = {n: float(sum(p[1] for p in d["conditions"][n])) for n in names}     # true durations (0 for null)
 
     sess = io.load_session(settings, sub, ses)
     masks = load_session_masks(settings, sub, ses)
@@ -269,6 +274,7 @@ def run_twostage(settings: dict, sub, ses, overwrite: bool = False, sources=None
                           result_path(settings, "twostage", sub, ses, f"{source}hrffitr2"), fill=np.nan)
         np.save(result_path(settings, "twostage", sub, ses, f"{source}hrfbank", "npy"), bank.astype(np.float32))
         meta = {"source": source, "hrf_task": ts["hrf_task"], "conditions": names, "pulses": pulses,
+                "null_conditions": null_conds, "null_event_s": null_s,
                 "durations_s": durations, "dt": dt, "hrf_params": np.asarray(ids["params"]).tolist(),
                 "runs": sess.runs, "units": "beta = % signal change per second of stimulation (unit-integral HRF)"}
         result_path(settings, "twostage", sub, ses, f"{source}", "json").write_text(json.dumps(meta, indent=2))

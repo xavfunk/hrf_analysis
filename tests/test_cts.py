@@ -218,3 +218,21 @@ def test_durationmaps_dose_contrasts(cts, tmp_path):
     for k in ("dExpN", "dExpA", "dIsiRatio"):
         assert list(d_out.glob(f"*contrast-10mgVsplacebo_desc-twostagefirPeak{k}.nii.gz")), k
     assert list(d_out.glob("*dose-placebo_desc-twostagefirPeakExpN.nii.gz"))
+
+
+def test_zhou_cts_model_recovers_parameters():
+    """Noise-free CTS-model amplitudes (Zhou et al. 2018) are fitted back to the generating grid point."""
+    import numpy as np
+
+    from hrf_analysis.durationmaps import fit_zhou_grid, zhou_bank
+
+    pulses = [[[0.0, d]] for d in (0.0167, 0.0333, 0.0667, 0.1333, 0.2667, 0.5333)] + [[[0.0, 0.1333], [0.6667, 0.1333]]]
+    cfg = {"zhou": {"n": [1.0, 4.0], "n_n": 7, "n_tau": 9, "n_sigma": 9}}
+    P, S = zhou_bank(pulses, cfg)
+    assert S.shape == (len(P), 7) and np.all(np.diff(S[:, :6], axis=1) >= -1e-12)   # monotonic in duration
+    idx = np.array([3, 100, 250, 400])
+    f = fit_zhou_grid((S[idx] * 7.0).T, P, S)
+    np.testing.assert_allclose(f["tau"] / 1000, P[idx, 0])
+    np.testing.assert_allclose(f["n"], P[idx, 2])
+    np.testing.assert_allclose(f["g"], 7.0, rtol=1e-6)
+    assert np.all(f["r2"] > 0.999999)

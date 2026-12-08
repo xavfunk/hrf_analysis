@@ -1,7 +1,9 @@
 """Voxelwise duration maps for CTS: power-law (compression) and log-Gaussian (duration tuning) fits.
 
-Per voxel, the response amplitude of the single-pulse conditions (dur_2 ... dur_64; ``isi_64`` and ``dur_0`` excluded
-from the fits) is taken from a fitted stream (``durationmaps.source``):
+Per voxel, the response amplitude of the single-pulse conditions (dur_2 ... dur_64; ``isi_64`` excluded
+from the fits; the null trial ``dur_0`` enters as a d = 0 point with ``include_null``: its measured amplitude for
+two-stage sources (nominal event, see twostage), 0 for GLMsingle sources, where it is not modelled) is taken from a
+fitted stream (``durationmaps.source``):
 
 - ``twostage_fir`` / ``twostage_glmsingle`` (default ``twostage_fir``): gain x unit response of the voxel's HRF;
   ``measure: peak`` = gain x peak of the condition's predicted response, ``auc`` = gain x total duration;
@@ -13,6 +15,13 @@ Two models, both fitted by grid search with closed-form linear parameters (vecto
 - power law R = A * d**n (d in s; least squares on the linear scale, any sign of R): maps of A, n, R2;
 - log-Gaussian R = baseline + amp * exp(-(ln d - ln mu)**2 / (2 sigma**2)), amp > 0: maps of mu (preferred
   duration, ms), sigma (width, natural-log units), amp, baseline, R2.
+
+- compressive temporal summation (Zhou et al. 2018, ``durationmaps.zhou``): neural response
+  r(t) = L(t)**n / (sigma**n + L(t)**n), L = stimulus * IRF, IRF = t exp(-t / tau) (unit area; optional transient
+  term omega as in Zhou et al. 2019); predicted amplitude of a condition = g * integral r dt (the BOLD response
+  integrates the sub-second neural response). Grid over (tau, sigma, n) with closed-form g >= 0; the condition's
+  actual pulses are used, so isi_64 can be fitted too (``include_isi``). Maps: tau (ms), sigma, n, g, R2. The
+  integral is proportional to the AUC measure; for these short stimuli the peak measure differs from it by ~1 %.
 
 ``R2Gain`` = R2(Gaussian) - R2(power law); ``R2GainAdj`` the same with adjusted R2 (4 vs 2 parameters); ``GaussDrop``
 = how far the tuning curve falls below its peak at the shortest/longest tested duration (smaller side). ``tuned`` =
@@ -38,7 +47,7 @@ from .config import discover_sessions, file_prefix, out_dir, result_path, select
 
 log = logging.getLogger(__name__)
 MAPS = ("ExpA", "ExpN", "ExpR2", "IsiRatio", "GaussMu", "GaussSigma", "GaussAmp", "GaussBase", "GaussR2", "R2Gain",
-        "R2GainAdj", "GaussDrop", "Tuned", "Responsive")
+        "R2GainAdj", "GaussDrop", "ZhouTau", "ZhouSigma", "ZhouN", "ZhouG", "ZhouR2", "Tuned", "Responsive")
 
 
 # ---------------------------------------------------------------------------
@@ -49,8 +58,11 @@ def fit_power_grid(d: np.ndarray, Y: np.ndarray, n_grid: np.ndarray) -> dict:
     sst = ((Y - Y.mean(0)) ** 2).sum(0)
     best = np.full(Y.shape[1], np.inf)
     A_b, n_b = np.full(Y.shape[1], np.nan), np.full(Y.shape[1], np.nan)
+    zero = d <= 0
     for n in n_grid:
-        g = d ** n
+        if zero.any() and n <= 0:          # a d = 0 point (null trial): only compressive/expansive n > 0 defined
+            continue
+        g = np.where(zero, 0.0, np.abs(d) ** n)
         A = g @ Y / (g @ g)
         sse = ((Y - np.outer(g, A)) ** 2).sum(0)
         better = sse < best
@@ -84,32 +96,160 @@ def fit_loggauss_grid(d: np.ndarray, Y: np.ndarray, mu_grid: np.ndarray, sigma_g
     return out
 
 
+_ZHOU_CACHE: dict = {}
+
+
+def zhou_irf(t: np.ndarray, tau: float, omega: float = 0.0, transient_factor: float = 1.5) -> np.ndarray:
+    """Neural impulse response t exp(-t/tau), unit sum (Zhou et al. 2018); omega > 0 subtracts a delayed transient
+    t exp(-t/(transient_factor tau)) (Zhou et al. 2019). t, tau in the same unit."""
+    g1 = t * np.exp(-t / tau)
+    g1 /= g1.sum()
+    if not omega:
+        return g1
+    g2 = t * np.exp(-t / (transient_factor * tau))
+    return g1 - omega * g2 / g2.sum()
+
+
+def zhou_bank(pulse_sets: list, cfg: dict) -> tuple[np.ndarray, np.ndarray]:
+    """Summed CTS-model response (seconds) of every condition for every grid point.
+
+    pulse_sets: per condition [[onset_s, duration_s], ...]. Returns params (G, 3: tau_s, sigma, n) and S (G, n_cond).
+    """
+    from scipy.signal import fftconvolve
+
+    from .twostage import add_box
+
+    z = cfg.get("zhou") or {}
+    key = (repr(pulse_sets), repr(sorted(z.items())))
+    if key in _ZHOU_CACHE:
+        return _ZHOU_CACHE[key]
+    dt = float(z.get("dt_ms", 1.0)) / 1000
+    irf_len = float(z.get("irf_length_s", 5.0))
+    end = max(on + du for ps in pulse_sets for on, du in ps)
+    n_t = int(np.ceil((end + irf_len) / dt))
+    stim = np.zeros((len(pulse_sets), n_t))
+    for c, ps in enumerate(pulse_sets):
+        for on, du in ps:
+            add_box(stim[c], on, on + du, dt)
+    taus = np.geomspace(*np.asarray(z.get("tau_range_ms", [5, 400])) / 1000, int(z.get("n_tau", 25)))
+    sigmas = np.geomspace(*z.get("sigma_range", [1e-3, 1.0]), int(z.get("n_sigma", 31)))
+    nz = z.get("n", [1.0, 4.0])
+    ns = np.array([float(nz)]) if np.isscalar(nz) else np.linspace(*nz, int(z.get("n_n", 13)))
+    omega = float(z.get("omega", 0.0))
+    t_irf = np.arange(0, irf_len, dt)
+    params, S = [], []
+    for tau in taus:
+        L = np.abs(fftconvolve(stim, zhou_irf(t_irf, tau, omega)[None], axes=1)[:, :n_t])   # (C, n_t)
+        for n in ns:
+            Ln = L ** n
+            r = Ln[None] / (sigmas[:, None, None] ** n + Ln[None])                        # (n_sigma, C, n_t)
+            S.append(r.sum(-1) * dt)
+            params += [(tau, sg, n) for sg in sigmas]
+    out = (np.array(params), np.concatenate(S).astype(np.float64))
+    _ZHOU_CACHE[key] = out
+    return out
+
+
+def zhou_predict(pulse_sets: list, tau_s: float, sigma: float, n: float, cfg: dict) -> np.ndarray:
+    """Summed CTS-model response (seconds, gain 1) of each condition for one parameter set."""
+    from scipy.signal import fftconvolve
+
+    from .twostage import add_box
+
+    z = cfg.get("zhou") or {}
+    dt = float(z.get("dt_ms", 1.0)) / 1000
+    irf_len = float(z.get("irf_length_s", 5.0))
+    end = max(on + du for ps in pulse_sets for on, du in ps)
+    n_t = int(np.ceil((end + irf_len) / dt))
+    stim = np.zeros((len(pulse_sets), n_t))
+    for c, ps in enumerate(pulse_sets):
+        for on, du in ps:
+            add_box(stim[c], on, on + du, dt)
+    t_irf = np.arange(0, irf_len, dt)
+    L = np.abs(fftconvolve(stim, zhou_irf(t_irf, tau_s, float(z.get("omega", 0.0)))[None], axes=1)[:, :n_t])
+    Ln = L ** n
+    return (Ln / (sigma ** n + Ln)).sum(-1) * dt
+
+
+def fit_zhou_grid(Y: np.ndarray, params: np.ndarray, S: np.ndarray, chunk: int = 4000) -> dict:
+    """Best (tau, sigma, n) per voxel for amplitudes Y (n_cond, V), gain g = max(<y, s> / <s, s>, 0)."""
+    V = Y.shape[1]
+    out = {k: np.full(V, np.nan) for k in ("tau", "sigma", "n", "g", "r2")}
+    SS = (S ** 2).sum(1)                                                   # (G,)
+    ok_g = SS > 0
+    S, SS, P = S[ok_g], SS[ok_g], params[ok_g]
+    for i in range(0, V, chunk):
+        y = Y[:, i:i + chunk].astype(np.float64)
+        bad = ~np.isfinite(y).all(0)                                       # e.g. no isi amplitude: left NaN
+        y[:, bad] = 0.0
+        yy = (y ** 2).sum(0)
+        YS = S @ y                                                         # (G, v)
+        g = np.maximum(YS / SS[:, None], 0)
+        sse = yy[None] - 2 * g * YS + g ** 2 * SS[:, None]
+        b = sse.argmin(0)
+        cols = np.arange(y.shape[1])
+        sst = ((y - y.mean(0)) ** 2).sum(0)
+        out["tau"][i:i + chunk] = P[b, 0] * 1000
+        out["sigma"][i:i + chunk], out["n"][i:i + chunk] = P[b, 1], P[b, 2]
+        out["g"][i:i + chunk] = g[b, cols]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            out["r2"][i:i + chunk] = np.where(sst > 0, 1 - sse[b, cols] / sst, np.nan)
+        for k in out:
+            out[k][i:i + chunk][bad] = np.nan
+    return out
+
+
+def zhou_fit(Y: np.ndarray, isi: np.ndarray | None, pulses, cfg: dict) -> dict | None:
+    """CTS-model maps (ZhouTau/Sigma/N/G/R2) for single-pulse amplitudes Y (n_dur, V) [+ isi (V,)]."""
+    z = cfg.get("zhou") or {}
+    if not z.get("enabled", True) or pulses is None:
+        return None
+    single_p, isi_p = pulses
+    sets, Yz = list(single_p), Y
+    if z.get("include_isi", True) and isi is not None and isi_p is not None:
+        sets, Yz = sets + [isi_p], np.vstack([Y, isi[None]])
+    params, S = zhou_bank(sets, cfg)
+    f = fit_zhou_grid(Yz, params, S)
+    return {"ZhouTau": f["tau"], "ZhouSigma": f["sigma"], "ZhouN": f["n"], "ZhouG": f["g"], "ZhouR2": f["r2"]}
+
+
+def condition_pulses(settings: dict, single: list) -> tuple[list, list | None]:
+    """Pulses of the single-pulse conditions (in the given order) and of the first multi-pulse condition (isi)."""
+    conds = settings["data"]["conditions"]
+    multi = [k for k, p in conds.items() if len(p) > 1]
+    return [conds[k] for k in single], (conds[multi[0]] if multi else None)
+
+
 def duration_fits(d: np.ndarray, Y: np.ndarray, isi: np.ndarray | None, ref32: np.ndarray | None, cfg: dict,
-                  chunk: int = 50000) -> dict:
+                  chunk: int = 50000, pulses=None) -> dict:
     """All maps for amplitudes Y (n_dur, V); isi / ref32: amplitude of isi_64 and dur_32 (V,) for the ratio."""
     mu_grid = np.geomspace(*np.asarray(cfg.get("mu_range_ms", [4, 2100])) / 1000, int(cfg.get("n_mu", 41)))
     sg_grid = np.linspace(*cfg.get("sigma_range", [0.2, 3.0]), int(cfg.get("n_sigma", 20)))
     n_grid = np.linspace(*cfg.get("n_range", [-1.0, 2.0]), int(cfg.get("n_n", 301)))
     V = Y.shape[1]
+    pos = d > 0
     res = {k: np.full(V, np.nan, np.float32) for k in MAPS}
     for i in range(0, V, chunk):
         sl = slice(i, i + chunk)
         y = Y[:, sl]
         pw = fit_power_grid(d, y, n_grid)
-        ga = fit_loggauss_grid(d, y, mu_grid, sg_grid)
+        ga = fit_loggauss_grid(d[pos], y[pos], mu_grid, sg_grid)       # log(d): no d = 0 point
         res["ExpA"][sl], res["ExpN"][sl], res["ExpR2"][sl] = pw["A"], pw["n"], pw["r2"]
         res["GaussMu"][sl], res["GaussSigma"][sl] = ga["mu"] * 1000, ga["sigma"]
         res["GaussAmp"][sl], res["GaussBase"][sl], res["GaussR2"][sl] = ga["amp"], ga["base"], ga["r2"]
+    zf = zhou_fit(Y, isi, pulses, cfg)
+    if zf is not None:
+        for k, v in zf.items():
+            res[k] = v.astype(np.float32)
     res["R2Gain"] = res["GaussR2"] - res["ExpR2"]
     # adjusted R2 (penalises the Gaussian's 4 parameters against the power law's 2; N = number of durations)
-    N = len(d)
-    adj = lambda r2, k: 1 - (1 - r2) * (N - 1) / max(N - k, 1)
-    res["R2GainAdj"] = (adj(res["GaussR2"], 4) - adj(res["ExpR2"], 2)).astype(np.float32)
+    adj = lambda r2, k, N: 1 - (1 - r2) * (N - 1) / max(N - k, 1)
+    res["R2GainAdj"] = (adj(res["GaussR2"], 4, int(pos.sum())) - adj(res["ExpR2"], 2, len(d))).astype(np.float32)
     # fall-off of the tuning curve from its peak at the shortest and longest tested duration (the smaller of the two)
     with np.errstate(invalid="ignore", divide="ignore"):
         lmu, sg = np.log(res["GaussMu"] / 1000), res["GaussSigma"]
-        g_lo = np.exp(-(np.log(d.min()) - lmu) ** 2 / (2 * sg ** 2))
-        g_hi = np.exp(-(np.log(d.max()) - lmu) ** 2 / (2 * sg ** 2))
+        g_lo = np.exp(-(np.log(d[pos].min()) - lmu) ** 2 / (2 * sg ** 2))
+        g_hi = np.exp(-(np.log(d[pos].max()) - lmu) ** 2 / (2 * sg ** 2))
         res["GaussDrop"] = (1 - np.maximum(g_lo, g_hi)).astype(np.float32)
     if isi is not None and ref32 is not None:
         with np.errstate(divide="ignore", invalid="ignore"):
@@ -142,6 +282,7 @@ def amplitudes(settings: dict, sub, ses, source: str, measure: str):
     conds = settings["data"]["conditions"]
     single = [k for k, p in conds.items() if len(p) == 1]
     multi = [k for k, p in conds.items() if len(p) > 1]
+    null = [k for k, p in conds.items() if len(p) == 0] if c.get("include_null", True) else []
     dur = {k: float(sum(x[1] for x in p)) for k, p in conds.items()}
     if source.startswith("twostage_"):
         src = source.removeprefix("twostage_")
@@ -153,8 +294,8 @@ def amplitudes(settings: dict, sub, ses, source: str, measure: str):
         hid = _load(result_path(settings, "twostage", sub, ses, f"{src}hrfid", create=False)).astype(int) - 1
         cvr2 = _load(result_path(settings, "twostage", sub, ses, f"{src}cvr2", create=False))
         responsive = np.nan_to_num(cvr2, nan=-1) > c.get("min_cvr2", 0.03)
-        if measure == "auc":
-            scale = {k: np.full(hid.shape, dur[k], np.float32) for k in names}
+        if measure == "auc":       # gain x area of the modelled event (nominal event for null trials)
+            scale = {k: np.full(hid.shape, sum(x[1] for x in meta["pulses"][k]), np.float32) for k in names}
         elif measure == "peak":
             bank = np.load(result_path(settings, "twostage", sub, ses, f"{src}hrfbank", "npy", create=False))
             scale = {}
@@ -178,6 +319,14 @@ def amplitudes(settings: dict, sub, ses, source: str, measure: str):
     else:
         raise ValueError(f"unknown durationmaps.source {source!r}")
     single = sorted([k for k in single if k in amp], key=dur.get)
+    for k in null:            # d = 0 point: measured null-trial response (FIR / two-stage), 0 where not modelled
+        if k not in amp:
+            if source.startswith("twostage_"):
+                log.warning("%s %s: %s not in the two-stage fit (refit twostage to include it): d = 0 point left out",
+                            sub, ses, k)
+                continue
+            amp[k] = np.zeros_like(next(iter(amp.values())))           # GLMsingle: null trials not modelled -> 0
+        single = [k] + single
     Y = np.stack([amp[k] for k in single])
     isi = ref = None
     if multi and multi[0] in amp:
@@ -213,7 +362,9 @@ def run_durationmaps(settings: dict, sub, overwrite: bool = False) -> None:
             log.warning("%s %s: durationmaps input missing (%s), skipped", sub, ses, e)
             continue
         mask = np.isfinite(Y).all(0) & (np.abs(Y).sum(0) > 0)
-        res = duration_fits(d, Y[:, mask], None if isi is None else isi[mask], None if ref32 is None else ref32[mask], c)
+        pulses = condition_pulses(settings, single)
+        res = duration_fits(d, Y[:, mask], None if isi is None else isi[mask], None if ref32 is None else ref32[mask], c,
+                            pulses=pulses)
         res["Responsive"] = responsive[mask].astype(np.float32)
         res["Tuned"] = tuned_mask(res, responsive[mask], c).astype(np.float32)
         _save_maps(res, mask, ref_img, lambda k, s=ses: result_path(settings, "durationmaps", sub, s, f"{tag}{k}"))
@@ -239,7 +390,7 @@ def run_durationmaps(settings: dict, sub, overwrite: bool = False) -> None:
         resp_m = np.mean(resp_stack, 0) >= 0.5                                  # responsive in most sessions
         mask = np.isfinite(Ym).all(0) & (np.abs(Ym).sum(0) > 0)
         res = duration_fits(d, Ym[:, mask], None if isi_m is None else isi_m[mask],
-                            None if ref_m is None else ref_m[mask], c)
+                            None if ref_m is None else ref_m[mask], c, pulses=pulses)
         res["Responsive"] = resp_m[mask].astype(np.float32)
         res["Tuned"] = tuned_mask(res, resp_m[mask], c).astype(np.float32)
         d_out = out_dir(settings, "durationmaps", sub)
@@ -250,15 +401,16 @@ def run_durationmaps(settings: dict, sub, overwrite: bool = False) -> None:
         if c.get("plots", True) and bg:
             _plot(settings, sub, "ses-avg", tag, res, mask, ref_img, np.mean(bg, 0), single, d)
     if stack:
-        _dose_maps(settings, sub, tag, d, stack, resp_stack, ses_used, ref_img, np.mean(bg, 0) if bg else None)
+        _dose_maps(settings, sub, tag, d, stack, resp_stack, ses_used, ref_img, np.mean(bg, 0) if bg else None,
+                   pulses=pulses)
 
 
 def _safe(label: str) -> str:
     return "".join(ch for ch in str(label) if ch.isalnum())
 
 
-def _dose_maps(settings, sub, tag, d, stack, resp_stack, ses_used, ref_img, bg_arr) -> None:
-    """Per dose: power-law fit (A, n, R2) and isi_64 / dur_32 ratio on the dose's session-averaged amplitudes; difference maps
+def _dose_maps(settings, sub, tag, d, stack, resp_stack, ses_used, ref_img, bg_arr, pulses=None) -> None:
+    """Per dose: power-law fit (A, n, R2), CTS-model fit (Zhou*) and isi_64 / dur_32 ratio on the dose's session-averaged amplitudes; difference maps
     of n, A and the ratio between doses.
 
     Contrasts: ``durationmaps.dose_contrasts`` ([[a, b], ...] -> a - b), default: every dose vs the reference, then
@@ -301,6 +453,13 @@ def _dose_maps(settings, sub, tag, d, stack, resp_stack, ses_used, ref_img, bg_a
             sl = np.flatnonzero(ok)[i:i + 50000]
             A.flat[sl], n.flat[sl], r2.flat[sl] = pw["A"], pw["n"], pw["r2"]
         fits[lev] = {"ExpA": A, "ExpN": n, "ExpR2": r2}
+        isi_lev = (np.nanmean([stack[k][1] for k in idx], 0) if all(stack[k][1] is not None for k in idx) else None)
+        zf = zhou_fit(Yv, None if isi_lev is None else isi_lev[ok], pulses, c)
+        if zf is not None:
+            for k, v in zf.items():
+                full = np.full(ok.shape, np.nan, np.float32)
+                full[ok] = v
+                fits[lev][k] = full
         # isi_64 / dur_32 on the dose's session-averaged amplitudes (same measure as the fits)
         if all(stack[k][1] is not None and stack[k][2] is not None for k in idx):
             isi_m = np.nanmean([stack[k][1] for k in idx], 0)

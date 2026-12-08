@@ -415,6 +415,10 @@ def run_group(settings: dict) -> None:
     if len(names) > 1 and any(len(p) for p in settings["data"]["conditions"].values()):
         plaw = power_law_table(mt, settings, label)
         plaw.to_csv(gd / f"group_task-{task}_desc-powerlaw.tsv", sep="\t", index=False)
+    zt = pd.DataFrame()
+    if len(plaw) and ((settings.get("durationmaps") or {}).get("zhou") or {}).get("enabled", True):
+        zt = cts_model_table(mt, settings, label)
+        zt.to_csv(gd / f"group_task-{task}_desc-ctsmodel.tsv", sep="\t", index=False)
     hrfch = pd.DataFrame()
     if len(plaw) and label and "hrftask_fir" in set(mt.stream):
         hrfch = hrf_change_table(mt, plaw, cfg, duration_measures(settings)[0])
@@ -441,6 +445,9 @@ def run_group(settings: dict) -> None:
                 plot_duration_response(mt, t, settings, f"{pre}_duration.png", f"group (n={n_sub}) {task} {t}")
                 plot_dose_summary(mt, plaw, t, settings, cfg if label else None, f"{pre}_dose_summary.png",
                                   f"group (n={n_sub}) {task} {t}")
+                if len(zt):
+                    plot_cts_model_summary(mt, zt, plaw, t, settings, cfg if label else None,
+                                           f"{pre}_ctsmodel_dose_summary.png", f"group (n={n_sub}) {task} {t}")
                 if len(hrfch):
                     plot_hrf_correlation(hrfch, t, cfg, duration_measures(settings)[0],
                                          f"{pre}_hrf_correlation.png", f"group (n={n_sub}) {task} {t}")
@@ -787,27 +794,52 @@ def fit_power_law(d: np.ndarray, y: np.ndarray) -> tuple[float, float, float]:
     from scipy.optimize import curve_fit
 
     d, y = np.asarray(d, float), np.asarray(y, float)
-    ok = np.isfinite(d) & np.isfinite(y) & (d > 0)
+    ok = np.isfinite(d) & np.isfinite(y) & (d >= 0)
     d, y = d[ok], y[ok]
-    if len(d) < 3:
+    if (d > 0).sum() < 3:
         return np.nan, np.nan, np.nan
-    pos = y > 0
+    zero = (d == 0).any()                 # a d = 0 point (null trial): the model predicts 0 there, needs n > 0
+    pos = (y > 0) & (d > 0)
     if pos.sum() >= 2:
         n0, logA0 = np.polyfit(np.log(d[pos]), np.log(y[pos]), 1)
         p0 = (np.exp(logA0), n0)
     else:
         p0 = (max(y.mean(), 1e-3), 0.5)
+    lo_n = 1e-3 if zero else -2
+    p0 = (p0[0], float(np.clip(p0[1], lo_n + 1e-3, 2.99)))
+    model = lambda x, A, n: A * np.where(x > 0, np.abs(x) ** n, 0.0)
     try:
-        (A, n), _ = curve_fit(lambda x, A, n: A * x ** n, d, y, p0=p0, bounds=([0, -2], [np.inf, 3]), maxfev=10000)
+        (A, n), _ = curve_fit(model, d, y, p0=p0, bounds=([0, lo_n], [np.inf, 3]), maxfev=10000)
     except (RuntimeError, ValueError):
         return np.nan, np.nan, np.nan
-    pred = A * d ** n
+    pred = model(d, A, n)
     ss = ((y - y.mean()) ** 2).sum()
     return float(A), float(n), float(1 - ((y - pred) ** 2).sum() / ss) if ss > 0 else np.nan
 
 
+def _null_conditions(settings: dict) -> list:
+    """Conditions without pulses (null trials, e.g. dur_0) used as a d = 0 point (durationmaps.include_null)."""
+    if not (settings.get("durationmaps") or {}).get("include_null", True):
+        return []
+    dur, npulse = _durations(settings)
+    return [c for c in dur if npulse[c] == 0]
+
+
+def _null_value(a: pd.Series, c: str, stream: str):
+    """Amplitude of null condition c: measured (FIR / two-stage), 0 for GLMsingle streams (not modelled), else None."""
+    if c in a.index and np.isfinite(a[c]):
+        return float(a[c])
+    return 0.0 if stream.startswith("glmsingle") else None
+
+
+def _xlog(dvals, d_min: float):
+    """Positions on a log duration axis: d = 0 drawn at d_min / 2.5 (labelled 0)."""
+    return np.where(np.asarray(dvals, float) > 0, dvals, d_min / 2.5)
+
+
 def power_law_table(mt: pd.DataFrame, settings: dict, label: str | None) -> pd.DataFrame:
-    """Per target x stream x subject x dose x measure: power-law fit over single-pulse conditions, + isi/single ratio.
+    """Per target x stream x subject x dose x measure: power-law fit over single-pulse conditions (+ the null trial
+    as a d = 0 point: measured for FIR / two-stage, 0 for GLMsingle), + isi/single ratio.
 
     Measures: ``group.duration_metrics`` (peak, auc, early); ``measure`` column.
 
@@ -816,6 +848,7 @@ def power_law_table(mt: pd.DataFrame, settings: dict, label: str | None) -> pd.D
     dur, npulse = _durations(settings)
     single = [c for c in dur if npulse[c] == 1]
     multi = [c for c in dur if npulse[c] > 1]
+    null = _null_conditions(settings)
     m = mt[(mt.aggregation != "voxel") & mt.condition.isin(list(dur))].copy()
     measures = [x for x in duration_measures(settings)[1] if x in m]
     if not measures or m.empty:
@@ -830,9 +863,13 @@ def power_law_table(mt: pd.DataFrame, settings: dict, label: str | None) -> pd.D
         for measure in measures:
             a = d.set_index("condition")[measure]
             cs = [c for c in single if c in a.index]
-            A, n, r2 = fit_power_law([dur[c] for c in cs], [a[c] for c in cs])
+            xs, ys = [dur[c] for c in cs], [a[c] for c in cs]
+            nulls = [(c, _null_value(a, c, stream)) for c in null]
+            nulls = [(c, v) for c, v in nulls if v is not None]
+            xs, ys = [0.0] * len(nulls) + xs, [v for _, v in nulls] + ys
+            A, n, r2 = fit_power_law(xs, ys)
             row = {"target": target, "stream": stream, "aggregation": agg, "sub": sub, lab: lev, "measure": measure,
-                   "A": A, "n": n, "fit_r2": r2, "n_conditions": len(cs)}
+                   "A": A, "n": n, "fit_r2": r2, "n_conditions": len(xs), "includes_null": bool(nulls)}
             for c in multi:        # ratio to the single pulse of the same total duration (e.g. isi_64 / dur_32)
                 same = [s for s in single if abs(dur[s] - dur[c]) < 1e-3]
                 if c in a.index and same and same[0] in a.index and a[same[0]] != 0:
@@ -853,6 +890,7 @@ def plot_dose_summary(mt: pd.DataFrame, pl: pd.DataFrame, target: str, settings:
     p_all = pl[pl.target == target]
     dur, npulse = _durations(settings)
     single = sorted([c for c in dur if npulse[c] == 1], key=dur.get)
+    null = _null_conditions(settings)
     label = cfg["label"] if cfg else None
     lab = label or "level"
     levels = cfg["order"] if cfg else ["all"]
@@ -862,7 +900,7 @@ def plot_dose_summary(mt: pd.DataFrame, pl: pd.DataFrame, target: str, settings:
         return
     agg = "average_before" if "average_before" in set(p.aggregation) else p.aggregation.iloc[0]
     p, p_all = p[p.aggregation == agg], p_all[p_all.aggregation == agg]
-    m = mt[(mt.target == target) & (mt.aggregation == agg) & mt.condition.isin(single)]
+    m = mt[(mt.target == target) & (mt.aggregation == agg) & mt.condition.isin(single + null)]
     if label:
         m = m[m[label].notna()]
     else:
@@ -888,18 +926,24 @@ def plot_dose_summary(mt: pd.DataFrame, pl: pd.DataFrame, target: str, settings:
             cs = [c for c in single if c in g.index]
             if not cs:
                 continue
-            xs, ys = np.array([dur[c] for c in cs]), g.loc[cs, "mean"].to_numpy()
+            for c in null:            # d = 0 point (0 for GLMsingle streams)
+                if c not in g.index and stream.startswith("glmsingle"):
+                    g.loc[c, ["mean", "sem"]] = [0.0, 0.0]
+            cs = [c for c in null if c in g.index] + cs
+            xs, ys = np.array([dur[c] for c in cs]), g.loc[cs, "mean"].to_numpy(float)
             A, n, _ = fit_power_law(xs, ys)
-            ax.errorbar(xs, ys, yerr=g.loc[cs, "sem"], color=cols[lev], ls="none", marker="o", ms=4, capsize=3)
-            ax_lin.errorbar(1000 * xs, ys, yerr=g.loc[cs, "sem"], color=cols[lev], ls="none", marker="o", ms=4,
-                            capsize=3)
+            ax.errorbar(_xlog(xs, min(ticks)), ys, yerr=g.loc[cs, "sem"].to_numpy(float), color=cols[lev], ls="none",
+                        marker="o", ms=4, capsize=3)
+            ax_lin.errorbar(1000 * xs, ys, yerr=g.loc[cs, "sem"].to_numpy(float), color=cols[lev], ls="none",
+                            marker="o", ms=4, capsize=3)
             if np.isfinite(n):
                 ax.plot(dd, A * dd ** n, color=cols[lev], lw=1.5, label=f"{lev}: n={n:.2f}")
                 ax_lin.plot(1000 * dd_lin, A * dd_lin ** n, color=cols[lev], lw=1.5, label=f"{lev}: n={n:.2f}")
                 if lin_ref is None or lev == ref:
                     lin_ref = A * max(ticks) ** n                       # linear reference through the longest pulse
         ax.set_xscale("log")
-        ax.set_xticks(ticks, [f"{1000 * t:.0f}" for t in ticks], minor=False)
+        xt = ([min(ticks) / 2.5] if null else []) + ticks
+        ax.set_xticks(xt, (["0"] if null else []) + [f"{1000 * t:.0f}" for t in ticks], minor=False)
         ax.minorticks_off()
         ax.set(title=f"{STREAM_STYLE[stream]['label']}: {measure} = A d^n", xlabel="duration (ms)",
                ylabel=METRIC_LABELS[measure])
@@ -952,12 +996,215 @@ def plot_dose_summary(mt: pd.DataFrame, pl: pd.DataFrame, target: str, settings:
         ax.set_title("exponent n by measure", fontsize=9)
         ax.legend(frameon=False, fontsize=7)
     ref_txt = f"; p: paired t vs {ref}, uncorrected" if ref else ""
-    fig.suptitle(f"{title} ({agg.replace('_', ' ')}; measure: {measure}; fits per subject x {lab} on single pulses; "
+    fig.suptitle(f"{title} ({agg.replace('_', ' ')}; measure: {measure}; fits per subject x {lab} on single pulses"
+                 f"{' + ' + null[0] + ' at d = 0' if null else ''}; "
                  f"grey = subjects{ref_txt})")
     fig.tight_layout()
     fig.savefig(out, dpi=120)
     plt.close(fig)
 
+
+
+# ---------------------------------------------------------------------------
+# Compressive temporal summation model (Zhou et al. 2018) at region level
+# ---------------------------------------------------------------------------
+def _cts_model_inputs(settings: dict):
+    """Single-pulse conditions (by duration), the multi-pulse condition (isi), their pulses and the model config."""
+    from .durationmaps import condition_pulses
+
+    dur, npulse = _durations(settings)
+    single = sorted([c for c in dur if npulse[c] == 1], key=dur.get)
+    multi = [c for c in dur if npulse[c] > 1]
+    cfg = dict(settings.get("durationmaps") or {})
+    cfg["zhou"] = {**(cfg.get("zhou") or {}), **((settings.get("group") or {}).get("zhou") or {})}
+    sp, ip = condition_pulses(settings, single)
+    use_isi = bool(cfg["zhou"].get("include_isi", True)) and ip is not None and multi
+    return dur, single, (multi[0] if use_isi else None), sp + ([ip] if use_isi else []), cfg
+
+
+def _cts_sets(null_used: list, sets: list) -> list:
+    """Model pulse sets with the null conditions (no pulses: summed response 0) in front."""
+    return [[] for _ in null_used] + sets
+
+
+def cts_model_table(mt: pd.DataFrame, settings: dict, label: str | None) -> pd.DataFrame:
+    """Per target x stream x subject x dose x measure: CTS-model fit (tau, sigma, n, gain g, R2) to the region-level
+    amplitudes of the single pulses (+ isi_64, + the null trial as a d = 0 point: measured for FIR / two-stage, 0 for
+    GLMsingle). Same grid / settings as the voxel maps (``durationmaps.zhou``,
+    overridable with ``group.zhou``). Sessions of the same dose are averaged within subject first."""
+    from .durationmaps import fit_zhou_grid, zhou_bank
+
+    dur, single, isi, sets, cfg = _cts_model_inputs(settings)
+    null = _null_conditions(settings)
+    conds = single + ([isi] if isi else [])
+    m = mt[(mt.aggregation != "voxel") & mt.condition.isin(conds + null)].copy()
+    measures = [x for x in duration_measures(settings)[1] if x in m]
+    if not measures or m.empty or len(single) < 3:
+        return pd.DataFrame()
+    lab = label or "_level"
+    if not label:
+        m[lab] = "all"
+    m = m[m[lab].notna()]
+    g = m.groupby(["target", "stream", "aggregation", "sub", lab, "condition"], as_index=False)[measures].mean()
+    batches = {}                     # number of null points used -> (keys, amplitude columns)
+    for k, d in g.groupby(["target", "stream", "aggregation", "sub", lab]):
+        for measure in measures:
+            a = d.set_index("condition")[measure]
+            if not all(c in a.index for c in conds):
+                continue
+            nv = [v for v in (_null_value(a, c, k[1]) for c in null) if v is not None]
+            b = batches.setdefault(len(nv), ([], []))
+            b[0].append((*k, measure))
+            b[1].append(np.concatenate([nv, a.loc[conds].to_numpy(float)]))
+    rows = []
+    for n_null, (keys, cols) in batches.items():
+        params, S = zhou_bank(_cts_sets(null[:n_null], sets), cfg)
+        f = fit_zhou_grid(np.array(cols).T, params, S)
+        for i, (target, stream, agg, sub, lev, measure) in enumerate(keys):
+            rows.append({"target": target, "stream": stream, "aggregation": agg, "sub": sub, lab: lev,
+                         "measure": measure, "tau_ms": f["tau"][i], "sigma": f["sigma"][i], "n_cts": f["n"][i],
+                         "g": f["g"][i], "fit_r2": f["r2"][i], "n_conditions": len(conds) + n_null,
+                         "includes_isi": bool(isi), "includes_null": bool(n_null)})
+    if not rows:
+        return pd.DataFrame()
+    out = pd.DataFrame(rows)
+    return out.rename(columns={"_level": "level"}) if not label else out
+
+
+def plot_cts_model_summary(mt: pd.DataFrame, zt: pd.DataFrame, pl: pd.DataFrame, target: str, settings: dict,
+                           cfg: dict | None, out, title="") -> None:
+    """Rows: streams. Columns: data vs CTS-model fit per dose (log and linear duration axis; isi_64 as an open
+    symbol at its total duration, the model's isi prediction as a cross); per-subject tau, sigma, gain, n (if free)
+    and fit R2 (with the power law's R2 for comparison) by dose."""
+    from scipy import stats
+
+    from .durationmaps import fit_zhou_grid, zhou_bank, zhou_predict
+
+    plt = _plt()
+    measure = duration_measures(settings)[0]
+    dur, single, isi, sets, zcfg = _cts_model_inputs(settings)
+    null = _null_conditions(settings)
+    conds = single + ([isi] if isi else [])
+    label = cfg["label"] if cfg else None
+    lab = label or "level"
+    levels = cfg["order"] if cfg else ["all"]
+    ref = cfg["reference"] if cfg else None
+    z = zt[(zt.target == target) & (zt.measure == measure)]
+    if z.empty:
+        return
+    agg = "average_before" if "average_before" in set(z.aggregation) else z.aggregation.iloc[0]
+    z = z[z.aggregation == agg]
+    p = pl[(pl.target == target) & (pl.aggregation == agg)]
+    p = p[p.measure == measure] if "measure" in p else p
+    m = mt[(mt.target == target) & (mt.aggregation == agg) & mt.condition.isin(conds + null)]
+    m = m[m[label].notna()] if label else m.assign(level="all")
+    streams = [s for s in STREAM_STYLE if s in set(z.stream)]
+    if not streams:
+        return
+    n_free = z["n_cts"].nunique() > 1
+    pcols = [("tau_ms", "time constant tau (ms)", True), ("sigma", "semi-saturation sigma", True),
+             ("g", f"gain g ({measure} per s of summed response)", False)]
+    if n_free:
+        pcols.append(("n_cts", "exponent n", False))
+    pcols.append(("fit_r2", "fit R2 (CTS model; power law dashed)", False))
+    ncol = 2 + len(pcols)
+    colors = _condition_colors(levels)
+    x = {lev: i for i, lev in enumerate(levels)}
+    ticks = [dur[c] for c in single]
+    dd = np.geomspace(min(ticks), max(ticks), 40)
+    dd_lin = np.linspace(0.0, max(ticks), 60)          # linear axis: from d = 0 (model prediction 0 there)
+    curve_sets = [[[0.0, float(t)]] for t in dd]
+    curve_sets_lin = [[[0.0, float(t)]] if t > 0 else [] for t in dd_lin]
+    fig, axes = plt.subplots(len(streams), ncol, figsize=(4.0 * ncol, 3.4 * len(streams)), squeeze=False)
+    for i, stream in enumerate(streams):
+        zs, ms, ps = z[z.stream == stream], m[m.stream == stream], p[p.stream == stream]
+        ax_log, ax_lin = axes[i, 0], axes[i, 1]
+        for lev in levels:
+            gm = _subject_means(ms[ms[lab] == lev], measure, ["condition"]).set_index("condition")
+            if not all(c in gm.index for c in conds):
+                continue
+            for c in null:
+                if c not in gm.index and stream.startswith("glmsingle"):
+                    gm.loc[c, ["mean", "sem"]] = [0.0, 0.0]
+            nulls = [c for c in null if c in gm.index]
+            # fit to the group-mean curve of this dose (display); parameters panels use per-subject fits
+            params, S = zhou_bank(_cts_sets(nulls, sets), zcfg)
+            f = fit_zhou_grid(gm.loc[nulls + conds, "mean"].to_numpy(float)[:, None], params, S)
+            tau, sg, nn, gg = f["tau"][0] / 1000, f["sigma"][0], f["n"][0], f["g"][0]
+            xs = np.array(ticks)
+            for ax, is_log in ((ax_log, True), (ax_lin, False)):
+                ax.errorbar(1000 * xs, gm.loc[single, "mean"], yerr=gm.loc[single, "sem"], color=colors[lev],
+                            ls="none", marker="o", ms=4, capsize=3)
+                for c in nulls:       # d = 0 point
+                    ax.errorbar(1000 * (min(ticks) / 2.5 if is_log else 0.0), gm.loc[c, "mean"],
+                                yerr=gm.loc[c, "sem"], color=colors[lev], ls="none", marker="o", ms=4, capsize=3)
+                if np.isfinite(tau):
+                    xx, cs_ = (dd, curve_sets) if is_log else (dd_lin, curve_sets_lin)
+                    pred = gg * zhou_predict(cs_, tau, sg, nn, zcfg)
+                    ax.plot(1000 * xx, pred, color=colors[lev], lw=1.5,
+                            label=f"{lev}: tau={1000 * tau:.0f} ms, sigma={sg:.2g}" + (f", n={nn:.1f}" if n_free else ""))
+                    if is_log and nulls:      # model prediction at d = 0 (always 0) at the '0' position
+                        ax.plot(1000 * min(ticks) / 2.5, 0.0, marker="x", color=colors[lev], ms=7, ls="none")
+                if isi:
+                    xi = 1000 * dur[isi]
+                    ax.errorbar(xi * 1.04, gm.loc[isi, "mean"], yerr=gm.loc[isi, "sem"], color=colors[lev],
+                                ls="none", marker="o", mfc="white", ms=5, capsize=3)
+                    if np.isfinite(tau):
+                        ax.plot(xi * 1.04, gg * zhou_predict([sets[-1]], tau, sg, nn, zcfg)[0], marker="x",
+                                color=colors[lev], ms=7, ls="none")
+        ax_log.set_xscale("log")
+        ax_log.set_xticks([1000 * t for t in ([min(ticks) / 2.5] if null else []) + ticks],
+                          (["0"] if null else []) + [f"{1000 * t:.0f}" for t in ticks])
+        ax_log.minorticks_off()
+        ax_log.set(title=f"{STREAM_STYLE[stream]['label']}: CTS model fit", xlabel="duration (ms)",
+                   ylabel=METRIC_LABELS.get(measure, measure))
+        ax_log.legend(frameon=False, fontsize=6.5)
+        ax_lin.set_xlim(0, 1000 * max(ticks) * 1.1), ax_lin.set_ylim(bottom=0)
+        ax_lin.set(title="linear duration axis" + (" (open: isi_64, x: model)" if isi else ""),
+                   xlabel="duration (ms)", ylabel=METRIC_LABELS.get(measure, measure))
+        for j, (col, ylab, logy) in enumerate(pcols, start=2):
+            ax = axes[i, j]
+            w = zs.pivot_table(index="sub", columns=lab, values=col).reindex(
+                columns=[lv for lv in levels if lv in set(zs[lab])])
+            for _, row in w.iterrows():
+                ax.plot([x[c] for c in w.columns], row.values, color="0.75", lw=0.8, marker="o", ms=2.5, zorder=1)
+            for lev in w.columns:
+                v = w[lev].dropna()
+                if logy:       # geometric mean +- SEM on the log scale
+                    lv_ = np.log10(v)
+                    c_, e_ = lv_.mean(), lv_.std(ddof=1) / np.sqrt(len(lv_)) if len(lv_) > 1 else np.nan
+                    ax.errorbar(x[lev], 10 ** c_, yerr=[[10 ** c_ - 10 ** (c_ - e_)], [10 ** (c_ + e_) - 10 ** c_]]
+                                if np.isfinite(e_) else None, color=colors[lev], marker="s", ms=7, capsize=4, lw=2,
+                                zorder=3)
+                else:
+                    sem = v.std(ddof=1) / np.sqrt(len(v)) if len(v) > 1 else np.nan
+                    ax.errorbar(x[lev], v.mean(), yerr=sem, color=colors[lev], marker="s", ms=7, capsize=4, lw=2,
+                                zorder=3)
+                if ref and lev != ref and ref in w:
+                    pair = w[[lev, ref]].dropna()
+                    if len(pair) > 2:
+                        a_, b_ = (np.log10(pair[lev]), np.log10(pair[ref])) if logy else (pair[lev], pair[ref])
+                        ax.annotate(f"p={stats.ttest_rel(a_, b_).pvalue:.2g}", (x[lev], 1.0),
+                                    xycoords=("data", "axes fraction"), ha="center", va="top", fontsize=7)
+            if col == "fit_r2" and len(ps):
+                pr = ps.groupby(lab)["fit_r2"].mean().reindex([lv for lv in levels if lv in set(ps[lab])])
+                ax.plot([x[lv] for lv in pr.index], pr.values, color="k", ls="--", lw=1, marker="", label="power law")
+                ax.legend(frameon=False, fontsize=7)
+            if logy:
+                ax.set_yscale("log")
+            ax.set_xticks(range(len(levels)), levels)
+            ax.set_xlim(-0.5, len(levels) - 0.5)
+            ax.set_title(ylab, fontsize=9)
+    zc = zcfg["zhou"]
+    nfix = "n free" if n_free else f"n = {zc.get('n', 2)}"
+    ref_txt = f"; p: paired t vs {ref} (log scale for tau, sigma), uncorrected" if ref else ""
+    fig.suptitle(f"{title}: compressive temporal summation (Zhou et al. 2018; {nfix}; "
+                 f"{'single pulses + ' + isi if isi else 'single pulses'}{' + ' + null[0] + ' at d = 0 (x: model)' if null else ''}; "
+                 f"{agg.replace('_', ' ')}; measure: "
+                 f"{measure}; fits per subject x {lab}; grey = subjects{ref_txt})", fontsize=10)
+    fig.tight_layout()
+    fig.savefig(out, dpi=120)
+    plt.close(fig)
 
 # ---------------------------------------------------------------------------
 # Dose effects on CTS vs dose effects on the HRF (same voxels)
