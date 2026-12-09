@@ -90,6 +90,12 @@ def collect(settings: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
         for col in cols:
             if col in df:
                 df[col] = pd.to_numeric(df[col], errors="coerce")
+    # two-stage streams of HRF sources no longer in twostage.sources (e.g. glmsingle) are left out of the group step
+    sources = set((settings.get("twostage") or {}).get("sources") or [])
+    drop = lambda df: df[~(df["stream"].astype(str).str.startswith("twostage_")
+                           & ~df["stream"].astype(str).str.removeprefix("twostage_").isin(sources))] \
+        if "stream" in df and len(df) else df
+    tc, mt = drop(tc), drop(mt)
     for df in (tc, mt):
         if "condition" in df:
             c = df["condition"].astype(str)
@@ -427,6 +433,10 @@ def run_group(settings: dict) -> None:
     if len(plaw) and ((settings.get("durationmaps") or {}).get("zhou") or {}).get("enabled", True):
         zt = cts_model_table(mt, settings, label)
         zt.to_csv(gd / f"group_task-{task}_desc-ctsmodel.tsv", sep="\t", index=False)
+    sat = pd.DataFrame()
+    if len(plaw):
+        sat = subadditivity_table(mt, settings, label)
+        sat.to_csv(gd / f"group_task-{task}_desc-subadditivity.tsv", sep="\t", index=False)
     hrfch = pd.DataFrame()
     if len(plaw) and label and "hrftask_fir" in set(mt.stream):
         hrfch = hrf_change_table(mt, plaw, cfg, duration_measures(settings)[0])
@@ -464,6 +474,8 @@ def run_group(settings: dict) -> None:
                                            f"group (n={n_sub}) {task} {t}", by=label, order=cfg["order"])
     if settings.get("roi_grids"):
         plot_roi_grids(tc, mt, zt, plaw, settings, cfg if label else None, fig_dir, n_sub)
+        if len(sat):
+            plot_subadditivity(sat, settings, cfg if label else None, fig_dir, n_sub)
     log.info("group figures for %d targets -> %s", len(targets), fig_dir)
     if (settings["paths"]["output"] / "durationmaps").exists() and "durationmaps" in settings:
         from .durationmaps import plot_contrast_mosaics
@@ -1417,6 +1429,133 @@ def plot_roi_grids(tc: pd.DataFrame, mt: pd.DataFrame, zt: pd.DataFrame, pl: pd.
         fig.savefig(f"{pre}_parameters.png", dpi=110)
         plt.close(fig)
     log.info("ROI grid figures (%d grids) -> %s", len(settings["roi_grids"]), fig_dir)
+
+
+# ---------------------------------------------------------------------------
+# Sub-additivity ratio: R(d) / (2 R(d/2)), averaged over all duration pairs
+# ---------------------------------------------------------------------------
+def _duration_pairs(settings: dict) -> list[tuple[str, str]]:
+    """(condition d, condition d/2) for all single-pulse conditions whose half duration is also tested."""
+    dur, npulse = _durations(settings)
+    single = sorted([c for c in dur if npulse[c] == 1], key=dur.get)
+    return [(c, h) for c in single for h in single if abs(dur[c] - 2 * dur[h]) < 1e-3 * max(dur[c], 1e-6)]
+
+
+def subadditivity_table(mt: pd.DataFrame, settings: dict, label: str | None) -> pd.DataFrame:
+    """Per target x stream x aggregation x subject x dose x measure: ratio_<d>_<d/2> = R(d) / (2 R(d/2)) for every
+    duration pair and their mean (``subadditivity``; 1 = linear summation, < 1 sub-additive). Sessions of the same
+    dose are averaged within subject first. Pairs with R(d/2) <= ``group.subadditivity_min_frac`` (default 0.1) x
+    the largest amplitude of that curve are left out (a near-zero denominator makes the ratio explode)."""
+    pairs = _duration_pairs(settings)
+    if not pairs:
+        return pd.DataFrame()
+    min_frac = float((settings.get("group") or {}).get("subadditivity_min_frac", 0.1))
+    conds = sorted({c for p in pairs for c in p})
+    m = mt[(mt.aggregation != "voxel") & mt.condition.isin(conds)].copy()
+    measures = [x for x in duration_measures(settings)[1] if x in m]
+    if not measures or m.empty:
+        return pd.DataFrame()
+    lab = label or "_level"
+    if not label:
+        m[lab] = "all"
+    m = m[m[lab].notna()]
+    g = m.groupby(["target", "stream", "aggregation", "sub", lab, "condition"], as_index=False)[measures].mean()
+    rows = []
+    for (target, stream, agg, sub, lev), d in g.groupby(["target", "stream", "aggregation", "sub", lab]):
+        for measure in measures:
+            a = d.set_index("condition")[measure]
+            row = {"target": target, "stream": stream, "aggregation": agg, "sub": sub, lab: lev, "measure": measure}
+            vals = []
+            amax = float(np.nanmax(a.values)) if len(a) else np.nan
+            for c, h in pairs:
+                ok = c in a.index and h in a.index and a[h] > min_frac * amax     # near-zero R(d/2): ratio unstable
+                r = float(a[c] / (2 * a[h])) if ok else np.nan
+                row[f"ratio_{c}_{h}"] = r
+                vals.append(r)
+            row["subadditivity"] = float(np.nanmean(vals)) if np.isfinite(vals).any() else np.nan
+            row["n_pairs"] = int(np.isfinite(vals).sum())
+            rows.append(row)
+    out = pd.DataFrame(rows)
+    return out.rename(columns={"_level": "level"}) if not label else out
+
+
+def plot_subadditivity(sat: pd.DataFrame, settings: dict, cfg: dict | None, fig_dir, n_sub: int) -> None:
+    """Per roi_grid, for the methods in ``group.subadditivity_streams`` (default two-stage FIR-HRF, FIR):
+
+    - ``…_subadditivity.png``: mean ratio over the duration pairs per ROI by dose (one panel per method);
+    - ``…_subadditivity_pairs.png``: the ratio of every duration pair (rows) per ROI by dose, methods as columns.
+    Mean +- SEM over subjects; ``*``: paired t vs the reference dose, p < 0.05 uncorrected (needs > 2 subjects)."""
+    from scipy import stats
+
+    plt = _plt()
+    task = settings["data"]["task"]
+    g_cfg = settings.get("group") or {}
+    measure = duration_measures(settings)[0]
+    dur, _ = _durations(settings)
+    pairs = _duration_pairs(settings)
+    label = cfg["label"] if cfg else None
+    lab = label or "level"
+    levels = cfg["order"] if cfg else ["all"]
+    colors = _condition_colors(levels)
+    ref = cfg["reference"] if cfg else None
+    mf = float(g_cfg.get("subadditivity_min_frac", 0.1))
+    want = g_cfg.get("subadditivity_streams", ["twostage_fir", "fir"])
+
+    def panel(ax, ss, tg, col):
+        xr = np.arange(len(tg))
+        for k, lev in enumerate(levels):
+            v = ss[ss[lab] == lev].groupby(["target", "sub"])[col].mean()
+            g = v.groupby("target").agg(["mean", "std", "count"]).reindex(tg)
+            off = (k - (len(levels) - 1) / 2) * 0.12
+            ax.errorbar(xr + off, g["mean"], yerr=g["std"] / np.sqrt(g["count"]), color=colors[lev], marker="o",
+                        ms=4, lw=1, capsize=2, label=str(lev))
+        if ref:
+            for j, t in enumerate(tg):
+                w = ss[ss.target == t].pivot_table(index="sub", columns=lab, values=col)
+                for lev in [lv for lv in levels if lv != ref and lv in w and ref in w]:
+                    pr = w[[lev, ref]].dropna()
+                    if len(pr) > 2 and stats.ttest_rel(pr[lev], pr[ref]).pvalue < 0.05:
+                        ax.annotate("*", (j, 1.0), xycoords=("data", "axes fraction"), ha="center", va="top",
+                                    color=colors[lev], fontsize=12)
+        ax.axhline(1, color="k", lw=0.6, ls="--")
+        ax.set_xticks(xr, [_roi_label(t) for t in tg], fontsize=8)
+
+    for grid in settings.get("roi_grids") or []:
+        st = sat[sat.target.isin(grid["targets"]) & (sat.measure == measure) & (sat.aggregation == "average_before")]
+        tg = [t for t in grid["targets"] if t in set(st.target)]
+        streams = [s for s in want if s in set(st.stream)]
+        if not tg or not streams:
+            continue
+        head = (f"group (n={n_sub}) {task} {grid.get('title', grid['name'])}: sub-additivity R(d) / (2 R(d/2)), "
+                f"1 = linear\nmeasure {measure}; pairs with R(d/2) < {mf:g} x max left out; mean +- SEM over subjects"
+                + (f"; *: p < 0.05 paired t vs {ref}, uncorrected" if ref else ""))
+        # mean over pairs
+        fig, axes = plt.subplots(1, len(streams), figsize=(6.5 * len(streams), 3.4), squeeze=False, sharey=True)
+        for ax, stream in zip(axes[0], streams):
+            panel(ax, st[st.stream == stream], tg, "subadditivity")
+            ax.set_title(f"{STREAM_STYLE[stream]['label']}: mean over duration pairs", fontsize=10)
+        axes[0, 0].set_ylabel("R(d) / 2R(d/2)")
+        axes[0, 0].legend(fontsize=7, frameon=False)
+        fig.suptitle(head, fontsize=10)
+        fig.tight_layout()
+        fig.savefig(fig_dir / f"group_task-{task}_grid-{grid['name']}_subadditivity.png", dpi=110)
+        plt.close(fig)
+        # every pair: rows = pairs, columns = methods
+        fig, axes = plt.subplots(len(pairs), len(streams), figsize=(6.5 * len(streams), 2.5 * len(pairs)),
+                                 squeeze=False, sharey="row")
+        for i, (c, h) in enumerate(pairs):
+            for j, stream in enumerate(streams):
+                ax = axes[i, j]
+                panel(ax, st[st.stream == stream], tg, f"ratio_{c}_{h}")
+                if i == 0:
+                    ax.set_title(STREAM_STYLE[stream]["label"], fontsize=11)
+                if j == 0:
+                    ax.set_ylabel(f"{1000 * dur[c]:.0f} / 2 x {1000 * dur[h]:.0f} ms", fontsize=9)
+        axes[0, 0].legend(fontsize=7, frameon=False)
+        fig.suptitle(head.replace("sub-additivity", "sub-additivity per duration pair"), fontsize=10)
+        fig.tight_layout()
+        fig.savefig(fig_dir / f"group_task-{task}_grid-{grid['name']}_subadditivity_pairs.png", dpi=110)
+        plt.close(fig)
 
 # ---------------------------------------------------------------------------
 # Dose effects on CTS vs dose effects on the HRF (same voxels)

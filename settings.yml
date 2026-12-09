@@ -114,7 +114,7 @@ joint:
 twostage:
   hrf_task: HRF
   target_task: CTS
-  sources: [glmsingle, fir]
+  sources: [fir]                   # HRF source(s): fir (double gamma fitted to the HRF-task FIR) | glmsingle (dropped for now)
   dt: 0.05                         # s, resolution of the convolution
   null_event_s: 0.05               # conditions without pulses (dur_0) modelled as a nominal event of this length at
                                    # trial onset (gain = response to the empty trial); null = leave them out
@@ -399,6 +399,8 @@ group:
   condition_ignore: [none]              # labels treated as "no condition" (e.g. ses-00)
   duration_metric: peak                 # outcome for duration curves / power-law fits: peak | auc | early
   duration_metrics: [peak, auc, early]  # all fitted (robustness panel in the dose summary, powerlaw table)
+  subadditivity_min_frac: 0.1       # sub-additivity R(d)/(2R(d/2)): pairs with R(d/2) below this x the curve's max left out
+  subadditivity_streams: [twostage_fir, fir]   # methods (columns) in the sub-additivity figures
 
 summary:
   upsample_dt: 0.1                  # s, for HRF metrics (cubic spline)
