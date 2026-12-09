@@ -28,11 +28,12 @@ from .config import REPO_ROOT, condition_names, out_dir
 
 log = logging.getLogger(__name__)
 
-METRICS = ("peak", "time_to_peak", "fwhm", "undershoot", "auc", "early")
+METRICS = ("peak", "time_to_peak", "fwhm", "undershoot", "auc", "auc10", "early")
 METRIC_LABELS = {"peak": "peak (% signal change)", "time_to_peak": "time to peak (s)", "fwhm": "FWHM (s)",
                  "undershoot": "undershoot (% signal change)", "auc": "AUC 0-15 s (% x s)",
+                 "auc10": "AUC 0-10 s (% x s)",
                  "early": "early window mean (% signal change)"}
-AMPLITUDE_MEASURES = ("peak", "auc", "early")
+AMPLITUDE_MEASURES = ("peak", "auc", "auc10", "early")
 
 
 def duration_measures(settings: dict) -> tuple[str, list[str]]:
@@ -1006,7 +1007,7 @@ def plot_dose_summary(mt: pd.DataFrame, pl: pd.DataFrame, target: str, settings:
         # robustness: exponent per dose for each measure (mean +- SEM over subjects)
         ax = axes[i, -1]
         pa = p_all[p_all.stream == stream]
-        mstyle = {"peak": "-", "auc": "--", "early": ":"}
+        mstyle = {"peak": "-", "auc": "--", "auc10": "-.", "early": ":"}
         for mm in measures:
             pm = pa[pa.measure == mm] if "measure" in pa else pa
             gm = pm.groupby(lab)["n"].agg(["mean", "std", "count"]).reindex([lv for lv in levels if lv in set(pm[lab])])
@@ -1480,7 +1481,8 @@ def subadditivity_table(mt: pd.DataFrame, settings: dict, label: str | None) -> 
 
 
 def plot_subadditivity(sat: pd.DataFrame, settings: dict, cfg: dict | None, fig_dir, n_sub: int) -> None:
-    """Per roi_grid, for the methods in ``group.subadditivity_streams`` (default two-stage FIR-HRF, FIR):
+    """Per roi_grid and measure in ``group.subadditivity_measures`` (default: group.duration_metric), for the methods
+    in ``group.subadditivity_streams`` (default two-stage FIR-HRF, FIR):
 
     - ``…_subadditivity.png``: mean ratio over the duration pairs per ROI by dose (one panel per method);
     - ``…_subadditivity_pairs.png``: the ratio of every duration pair (rows) per ROI by dose, methods as columns.
@@ -1500,6 +1502,7 @@ def plot_subadditivity(sat: pd.DataFrame, settings: dict, cfg: dict | None, fig_
     ref = cfg["reference"] if cfg else None
     mf = float(g_cfg.get("subadditivity_min_frac", 0.1))
     want = g_cfg.get("subadditivity_streams", ["twostage_fir", "fir"])
+    measures = [m for m in (g_cfg.get("subadditivity_measures") or [measure]) if m in set(sat.measure)]
 
     def panel(ax, ss, tg, col):
         xr = np.arange(len(tg))
@@ -1520,7 +1523,7 @@ def plot_subadditivity(sat: pd.DataFrame, settings: dict, cfg: dict | None, fig_
         ax.axhline(1, color="k", lw=0.6, ls="--")
         ax.set_xticks(xr, [_roi_label(t) for t in tg], fontsize=8)
 
-    for grid in settings.get("roi_grids") or []:
+    for grid, measure in [(g_, m_) for g_ in settings.get("roi_grids") or [] for m_ in measures]:
         st = sat[sat.target.isin(grid["targets"]) & (sat.measure == measure) & (sat.aggregation == "average_before")]
         tg = [t for t in grid["targets"] if t in set(st.target)]
         streams = [s for s in want if s in set(st.stream)]
@@ -1538,7 +1541,7 @@ def plot_subadditivity(sat: pd.DataFrame, settings: dict, cfg: dict | None, fig_
         axes[0, 0].legend(fontsize=7, frameon=False)
         fig.suptitle(head, fontsize=10)
         fig.tight_layout()
-        fig.savefig(fig_dir / f"group_task-{task}_grid-{grid['name']}_subadditivity.png", dpi=110)
+        fig.savefig(fig_dir / f"group_task-{task}_grid-{grid['name']}_measure-{measure}_subadditivity.png", dpi=110)
         plt.close(fig)
         # every pair: rows = pairs, columns = methods
         fig, axes = plt.subplots(len(pairs), len(streams), figsize=(6.5 * len(streams), 2.5 * len(pairs)),
@@ -1554,7 +1557,7 @@ def plot_subadditivity(sat: pd.DataFrame, settings: dict, cfg: dict | None, fig_
         axes[0, 0].legend(fontsize=7, frameon=False)
         fig.suptitle(head.replace("sub-additivity", "sub-additivity per duration pair"), fontsize=10)
         fig.tight_layout()
-        fig.savefig(fig_dir / f"group_task-{task}_grid-{grid['name']}_subadditivity_pairs.png", dpi=110)
+        fig.savefig(fig_dir / f"group_task-{task}_grid-{grid['name']}_measure-{measure}_subadditivity_pairs.png", dpi=110)
         plt.close(fig)
 
 # ---------------------------------------------------------------------------

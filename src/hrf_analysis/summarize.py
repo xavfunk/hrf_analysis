@@ -22,8 +22,9 @@ from .config import discover_sessions, file_prefix, out_dir, result_path, sub_la
 
 log = logging.getLogger(__name__)
 
-METRICS = ("peak", "time_to_peak", "fwhm", "undershoot", "undershoot_time", "auc", "early")
+METRICS = ("peak", "time_to_peak", "fwhm", "undershoot", "undershoot_time", "auc", "auc10", "early")
 EARLY_WINDOW = (2.0, 5.0)   # s; overwritten from summary.early_window_s in summarize_subject
+AUC10_WINDOW = (0.0, 10.0)  # s; overwritten from summary.auc10_window_s in summarize_subject
 
 
 # ---------------------------------------------------------------------------
@@ -35,6 +36,8 @@ def hrf_metrics(times: np.ndarray, Y: np.ndarray, dt: float = 0.1, peak_window=(
     peak / time_to_peak: maximum within ``peak_window``; fwhm: width at half the peak (NaN if the curve does
     not drop below half the peak on both sides); undershoot / undershoot_time: minimum after the peak;
     auc: signed area under the curve from 0 s to the end of ``peak_window`` (% signal change x s);
+    auc10: signed area under the curve over ``AUC10_WINDOW`` (default 0-10 s: the positive response, without the
+    undershoot);
     early: mean over ``EARLY_WINDOW`` (the rising phase, less exposed to late / undershoot / venous effects).
     """
     Y = np.asarray(Y, float)
@@ -60,6 +63,9 @@ def hrf_metrics(times: np.ndarray, Y: np.ndarray, dt: float = 0.1, peak_window=(
     auc = np.trapezoid(Yf[in_auc], tf[in_auc], axis=0) if in_auc.sum() > 1 else np.full(Y.shape[1], np.nan)
     out = {"peak": peak, "time_to_peak": tf[ipk], "fwhm": fwhm, "undershoot": und,
            "undershoot_time": np.where(np.isfinite(und), tf[iund], np.nan), "auc": auc}
+    in_a10 = (tf >= AUC10_WINDOW[0]) & (tf <= AUC10_WINDOW[1])
+    out["auc10"] = (np.trapezoid(Yf[in_a10], tf[in_a10], axis=0) if in_a10.sum() > 1
+                    else np.full(Y.shape[1], np.nan))
     in_early = (tf >= EARLY_WINDOW[0]) & (tf <= EARLY_WINDOW[1])
     out["early"] = Yf[in_early].mean(0) if in_early.any() else np.full(Y.shape[1], np.nan)
     return {k: v[0] for k, v in out.items()} if squeeze else out
@@ -138,7 +144,7 @@ def _save_selections(settings, sub, ses, targets, ctx) -> None:
 # ---------------------------------------------------------------------------
 def _map_metrics(m: dict, n_cond: int) -> dict:
     """All metrics as maps for single-condition tasks; only AUC and peak per condition otherwise."""
-    return m if n_cond == 1 else {k: m[k] for k in ("auc", "peak", "early")}
+    return m if n_cond == 1 else {k: m[k] for k in ("auc", "auc10", "peak", "early")}
 
 
 def _summarize_fir(settings, sub, ses, targets, ref, col: _Collector):
@@ -222,7 +228,7 @@ def _summarize_glmsingle(settings, sub, ses, targets, ref, col: _Collector, stre
         cb = _load(result_path(gs, "glmsingle", sub, ses, "meanbeta", create=False))[..., None]
     r2 = _load(result_path(gs, "glmsingle", sub, ses, "r2", create=False))
     fitmask = idx > 0
-    scaled = ("peak", "undershoot", "auc", "early")
+    scaled = ("peak", "undershoot", "auc", "auc10", "early")
     for t in targets:
         if t.aggregation == "average_before":
             continue
@@ -290,7 +296,7 @@ def _summarize_twostage(settings, sub, ses, targets, ref, col: _Collector, sourc
     cvr2 = _load(result_path(settings, "twostage", sub, ses, f"{source}cvr2", create=False))
     valid = hid >= 0
     dsum = settings["summary"]["upsample_dt"]
-    scaled = ("peak", "undershoot", "auc", "early")
+    scaled = ("peak", "undershoot", "auc", "auc10", "early")
     for t in targets:
         if t.aggregation == "average_before":
             continue
@@ -362,8 +368,9 @@ def summarize_subject(settings: dict, sub) -> tuple[pd.DataFrame, pd.DataFrame]:
     from .masks import load_session_masks
     from .targets import Context, resolve_targets
 
-    global EARLY_WINDOW
+    global EARLY_WINDOW, AUC10_WINDOW
     EARLY_WINDOW = tuple(settings["summary"].get("early_window_s", EARLY_WINDOW))
+    AUC10_WINDOW = tuple(settings["summary"].get("auc10_window_s", AUC10_WINDOW))
     sub = sub_label(sub, settings)
     col = _Collector(sub)
     epochs = []
