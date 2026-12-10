@@ -438,6 +438,10 @@ def run_group(settings: dict) -> None:
     if len(plaw):
         sat = subadditivity_table(mt, settings, label)
         sat.to_csv(gd / f"group_task-{task}_desc-subadditivity.tsv", sep="\t", index=False)
+    rel = pd.DataFrame()
+    if len(plaw):
+        rel = relative_table(mt, settings, label)
+        rel.to_csv(gd / f"group_task-{task}_desc-relative.tsv", sep="\t", index=False)
     hrfch = pd.DataFrame()
     if len(plaw) and label and "hrftask_fir" in set(mt.stream):
         hrfch = hrf_change_table(mt, plaw, cfg, duration_measures(settings)[0])
@@ -477,6 +481,8 @@ def run_group(settings: dict) -> None:
         plot_roi_grids(tc, mt, zt, plaw, settings, cfg if label else None, fig_dir, n_sub)
         if len(sat):
             plot_subadditivity(sat, settings, cfg if label else None, fig_dir, n_sub)
+        if len(rel):
+            plot_relative(rel, settings, cfg if label else None, fig_dir, n_sub)
     log.info("group figures for %d targets -> %s", len(targets), fig_dir)
     if (settings["paths"]["output"] / "durationmaps").exists() and "durationmaps" in settings:
         from .durationmaps import plot_contrast_mosaics
@@ -1314,9 +1320,18 @@ def plot_roi_grids(tc: pd.DataFrame, mt: pd.DataFrame, zt: pd.DataFrame, pl: pd.
                             dc = dl[dl.condition == c]
                             if dc.empty:
                                 continue
-                            m = dc.groupby(["sub", "time"])["value"].mean().groupby("time").mean()
-                            ax.plot(m.index, m.values, color=ccol.get(c, "0.5" if npulse.get(c) == 0 else "tab:red"),
-                                    ls="--" if npulse.get(c, 1) != 1 else "-", lw=1.1, label=c)
+                            subj = dc.groupby(["sub", "time"])["value"].mean().unstack("time")   # subject curves
+                            m = subj.mean(0)
+                            colr = ccol.get(c, "0.5" if npulse.get(c) == 0 else "tab:red")
+                            ax.plot(m.index, m.values, color=colr, ls="--" if npulse.get(c, 1) != 1 else "-", lw=1.1,
+                                    label=c)
+                            n_s = subj.notna().sum(0)
+                            if (n_s > 1).any():           # 95 % CI over subjects: mean +- t(0.975, n-1) x SEM
+                                from scipy import stats as _st
+
+                                half = (_st.t.ppf(0.975, np.maximum(n_s - 1, 1)) * subj.std(0, ddof=1)
+                                        / np.sqrt(n_s)).where(n_s > 1)
+                                ax.fill_between(m.index, m - half, m + half, color=colr, alpha=0.15, lw=0)
                         ax.axhline(0, color="k", lw=0.4), ax.axvline(0, color="k", lw=0.4)
                         if i == 0:
                             ax.set_title(_roi_label(t), fontsize=10)
@@ -1328,7 +1343,8 @@ def plot_roi_grids(tc: pd.DataFrame, mt: pd.DataFrame, zt: pd.DataFrame, pl: pd.
                 h, lb = axes[0, 0].get_legend_handles_labels()
                 fig.legend(h, lb, loc="upper center", ncol=len(lb), fontsize=8, frameon=False, bbox_to_anchor=(0.5, 0.995))
                 fig.suptitle(f"group (n={n_sub}) {task} {grid.get('title', grid['name'])}: modeled responses by {label}, "
-                             f"{STREAM_STYLE[stream]['label']}", fontsize=11, y=1.03)
+                             f"{STREAM_STYLE[stream]['label']}"
+                             + ("; shaded: 95% CI over subjects" if n_sub > 1 else ""), fontsize=11, y=1.03)
                 fig.tight_layout(rect=(0, 0, 1, 0.96))
                 fig.savefig(f"{pre}_stream-{stream}_responses_by-{label}.png", dpi=110, bbox_inches="tight")
                 plt.close(fig)
@@ -1558,6 +1574,124 @@ def plot_subadditivity(sat: pd.DataFrame, settings: dict, cfg: dict | None, fig_
         fig.suptitle(head.replace("sub-additivity", "sub-additivity per duration pair"), fontsize=10)
         fig.tight_layout()
         fig.savefig(fig_dir / f"group_task-{task}_grid-{grid['name']}_measure-{measure}_subadditivity_pairs.png", dpi=110)
+        plt.close(fig)
+
+
+# ---------------------------------------------------------------------------
+# Response relative to the longest single pulse: 100 x R(d) / R(longest)
+# ---------------------------------------------------------------------------
+def _relative_reference(settings: dict) -> str | None:
+    dur, npulse = _durations(settings)
+    single = [c for c in dur if npulse[c] == 1]
+    return (settings.get("group") or {}).get("relative_reference") or (max(single, key=dur.get) if single else None)
+
+
+def relative_table(mt: pd.DataFrame, settings: dict, label: str | None) -> pd.DataFrame:
+    """Per target x stream x aggregation x subject x dose x measure x condition: ``pct_of_ref`` = 100 x R(condition)
+    / R(reference) (``group.relative_reference``, default the longest single pulse, dur_64). Sessions of the same dose
+    are averaged within subject first; left out where R(reference) <= 0."""
+    ref = _relative_reference(settings)
+    dur, npulse = _durations(settings)
+    if ref is None:
+        return pd.DataFrame()
+    conds = [c for c in dur]
+    m = mt[(mt.aggregation != "voxel") & mt.condition.isin(conds)].copy()
+    measures = [x for x in duration_measures(settings)[1] if x in m]
+    if not measures or m.empty:
+        return pd.DataFrame()
+    lab = label or "_level"
+    if not label:
+        m[lab] = "all"
+    m = m[m[lab].notna()]
+    g = m.groupby(["target", "stream", "aggregation", "sub", lab, "condition"], as_index=False)[measures].mean()
+    rows = []
+    for (target, stream, agg, sub, lev), d in g.groupby(["target", "stream", "aggregation", "sub", lab]):
+        a = d.set_index("condition")
+        if ref not in a.index:
+            continue
+        for measure in measures:
+            r0 = a.loc[ref, measure]
+            if not (np.isfinite(r0) and r0 > 0):
+                continue
+            for c in a.index:
+                rows.append({"target": target, "stream": stream, "aggregation": agg, "sub": sub, lab: lev,
+                             "measure": measure, "condition": c, "duration_s": dur.get(c, np.nan),
+                             "n_pulses": npulse.get(c, np.nan), "pct_of_ref": 100 * a.loc[c, measure] / r0,
+                             "reference": ref})
+    out = pd.DataFrame(rows)
+    return out.rename(columns={"_level": "level"}) if not label else out
+
+
+def plot_relative(rel: pd.DataFrame, settings: dict, cfg: dict | None, fig_dir, n_sub: int) -> None:
+    """Per roi_grid and measure (group.subadditivity_measures): % of the reference response per condition by dose;
+    rows = methods (group.subadditivity_streams), columns = ROIs + all ROIs (each subject's mean over the grid's ROIs).
+    Mean +- SEM over subjects; dashed: linear summation (100 x d / d_ref)."""
+    plt = _plt()
+    task = settings["data"]["task"]
+    g_cfg = settings.get("group") or {}
+    ref = _relative_reference(settings)
+    dur, npulse = _durations(settings)
+    single = sorted([c for c in dur if npulse[c] == 1], key=dur.get)
+    null = _null_conditions(settings)
+    multi = [c for c in dur if npulse[c] > 1]
+    label = cfg["label"] if cfg else None
+    lab = label or "level"
+    levels = cfg["order"] if cfg else ["all"]
+    colors = _condition_colors(levels)
+    want = g_cfg.get("subadditivity_streams", ["twostage_fir", "fir"])
+    measures = [m for m in (g_cfg.get("subadditivity_measures") or [duration_measures(settings)[0]])
+                if m in set(rel.measure)]
+    ticks = [dur[c] for c in single]
+    x0 = min(ticks) / 2.5
+    xpos = {c: dur[c] for c in single} | {c: x0 for c in null} | {c: dur[c] * 1.06 for c in multi}
+    for grid, measure in [(g_, m_) for g_ in settings.get("roi_grids") or [] for m_ in measures]:
+        r = rel[rel.target.isin(grid["targets"]) & (rel.measure == measure) & (rel.aggregation == "average_before")]
+        tg = [t for t in grid["targets"] if t in set(r.target)]
+        streams = [s for s in want if s in set(r.stream)]
+        if not tg or not streams:
+            continue
+        cols = tg + ["__all__"]
+        fig, axes = plt.subplots(len(streams), len(cols), figsize=(2.5 * len(cols), 2.8 * len(streams)), squeeze=False,
+                                 sharey=True)
+        for i, stream in enumerate(streams):
+            rs = r[r.stream == stream]
+            for j, t in enumerate(cols):
+                ax = axes[i, j]
+                if t == "__all__":      # per subject: mean over the grid's ROIs first
+                    d = rs.groupby(["sub", lab, "condition"], as_index=False)["pct_of_ref"].mean()
+                else:
+                    d = rs[rs.target == t]
+                for k, lev in enumerate(levels):
+                    v = d[d[lab] == lev].groupby(["condition", "sub"])["pct_of_ref"].mean()
+                    g = v.groupby("condition").agg(["mean", "std", "count"])
+                    for grp, style in (([c for c in null + single if c in g.index], dict(ls="-")),
+                                       ([c for c in multi if c in g.index], dict(ls="none", mfc="white"))):
+                        if not grp:
+                            continue
+                        ax.errorbar([1000 * xpos[c] for c in grp], g.loc[grp, "mean"],
+                                    yerr=g.loc[grp, "std"] / np.sqrt(g.loc[grp, "count"]), color=colors[lev],
+                                    marker="o", ms=3, lw=1, capsize=2, label=str(lev) if style["ls"] == "-" else None,
+                                    **style)
+                ax.plot([1000 * c for c in ticks], [100 * c / dur[ref] for c in ticks], color="0.5", ls="--", lw=0.8)
+                ax.axhline(100, color="k", lw=0.4)
+                ax.set_xscale("log")
+                ax.set_xticks([1000 * v for v in ([x0] if null else []) + ticks],
+                              (["0"] if null else []) + [f"{1000 * v:.0f}" for v in ticks], fontsize=6)
+                ax.minorticks_off()
+                ax.set_ylim(-10, 140)
+                ax.tick_params(labelsize=7)
+                if i == 0:
+                    ax.set_title("all ROIs" if t == "__all__" else _roi_label(t), fontsize=10,
+                                 fontweight="bold" if t == "__all__" else None)
+                if j == 0:
+                    ax.set_ylabel(f"{STREAM_STYLE[stream]['label']}\n% of {ref}", fontsize=8)
+                if i == len(streams) - 1:
+                    ax.set_xlabel("duration (ms)", fontsize=8)
+        axes[0, 0].legend(fontsize=6, frameon=False)
+        fig.suptitle(f"group (n={n_sub}) {task} {grid.get('title', grid['name'])}: response as % of {ref} ({measure}; "
+                     f"mean +- SEM over subjects; open: {', '.join(multi)}; dashed: linear summation)", fontsize=10)
+        fig.tight_layout()
+        fig.savefig(fig_dir / f"group_task-{task}_grid-{grid['name']}_measure-{measure}_relative.png", dpi=110)
         plt.close(fig)
 
 # ---------------------------------------------------------------------------
