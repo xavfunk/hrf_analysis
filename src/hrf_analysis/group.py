@@ -477,15 +477,19 @@ def run_group(settings: dict) -> None:
                 if label:
                     plot_duration_response(mt, t, settings, f"{pre}_duration_by-{label}.png",
                                            f"group (n={n_sub}) {task} {t}", by=label, order=cfg["order"])
-    if settings.get("roi_grids"):
+    if settings.get("roi_grids") and len(names) > 1:        # CTS: duration figures + HRF of the same voxels
         plot_roi_grids(tc, mt, zt, plaw, settings, cfg if label else None, fig_dir, n_sub)
         plot_roi_hrf(tc, mt, settings, cfg if label else None, fig_dir, n_sub)
         if len(sat):
             plot_subadditivity(sat, settings, cfg if label else None, fig_dir, n_sub)
         if len(rel):
             plot_relative(rel, settings, cfg if label else None, fig_dir, n_sub)
+    elif settings.get("roi_grids"):                          # HRF task: its own region fits (FIR)
+        if "fir" in set(tc.stream):
+            plot_roi_hrf(tc, mt, settings, cfg if label else None, fig_dir, n_sub, stream="fir", condition=names[0])
     log.info("group figures for %d targets -> %s", len(targets), fig_dir)
-    if (settings["paths"]["output"] / "durationmaps").exists() and "durationmaps" in settings:
+    if ((settings["paths"]["output"] / "durationmaps").exists() and "durationmaps" in settings
+            and task == (settings.get("twostage") or {}).get("target_task", "CTS")):   # duration maps: CTS only
         from .durationmaps import plot_contrast_mosaics
 
         plot_contrast_mosaics(settings)
@@ -1699,18 +1703,26 @@ def plot_relative(rel: pd.DataFrame, settings: dict, cfg: dict | None, fig_dir, 
 # ---------------------------------------------------------------------------
 # HRF task in the ROI grids (stream hrftask_fir: HRF-task FIR over exactly the target's voxels, per session)
 # ---------------------------------------------------------------------------
-def plot_roi_hrf(tc: pd.DataFrame, mt: pd.DataFrame, settings: dict, cfg: dict | None, fig_dir, n_sub: int) -> None:
-    """Per roi_grid: ``…_hrf_by-<dose>.png`` (rows = doses, columns = ROIs; group-mean HRF-task response with 95 % CI
-    over subjects, placebo dashed for reference) and ``…_hrf_metrics.png`` (peak, time to peak, FWHM, undershoot by
+def plot_roi_hrf(tc: pd.DataFrame, mt: pd.DataFrame, settings: dict, cfg: dict | None, fig_dir, n_sub: int,
+                 stream: str = "hrftask_fir", condition: str | None = None) -> None:
+    """Per roi_grid: ``…_hrf_by-<dose>.png`` (one panel per ROI, doses overlaid; group-mean HRF-task response with
+    95 % CI over subjects) and ``…_hrf_metrics.png`` (peak, time to peak, FWHM, undershoot by
     dose; mean +- SEM, subjects grey, paired t vs the reference dose). The voxels are those of the CTS targets; when
-    those were selected on HRF-task cvR2, the HRF amplitude is mildly circular (shapes and dose differences much less)."""
+    those were selected on HRF-task cvR2, the HRF amplitude is mildly circular (shapes and dose differences much less).
+
+    ``stream``: hrftask_fir (CTS group step: HRF task over the CTS targets' voxels) or a stream of the HRF task's own
+    region fits (``fir`` / ``glmsingle``, HRF group step; file names then carry ``_stream-<stream>``). The aggregation
+    (average_before / average_after) is that of each target."""
     from scipy import stats
 
     plt = _plt()
     task = settings["data"]["task"]
-    stream, agg = "hrftask_fir", "average_before"
-    d0 = tc[(tc.stream == stream) & (tc.aggregation == agg) & (tc.fold == "all")]
-    m0 = mt[(mt.stream == stream) & (mt.aggregation == agg)]
+    d0 = tc[(tc.stream == stream) & (tc.fold == "all") & tc.aggregation.isin(["average_before", "average_after"])]
+    m0 = mt[(mt.stream == stream) & mt.aggregation.isin(["average_before", "average_after"])]
+    if condition is not None:
+        d0, m0 = d0[d0.condition == condition], m0[m0.condition == condition]
+    tag = "" if stream == "hrftask_fir" else f"_stream-{stream}"
+    what = "HRF task (FIR)" if stream == "hrftask_fir" else f"HRF task ({STREAM_STYLE.get(stream, {}).get('label', stream)})"
     if d0.empty:
         return
     label = cfg["label"] if cfg else None
@@ -1732,35 +1744,32 @@ def plot_roi_hrf(tc: pd.DataFrame, mt: pd.DataFrame, settings: dict, cfg: dict |
         if not tg:
             continue
         pre = fig_dir / f"group_task-{task}_grid-{grid['name']}"
-        fig, axes = plt.subplots(len(levels), len(tg), figsize=(2.6 * len(tg), 2.3 * len(levels)), squeeze=False,
-                                 sharex=True, sharey="col")
-        for j, t in enumerate(tg):
+        # responses: one panel per region, doses overlaid (95 % CI over subjects)
+        nr = int(np.ceil(len(tg) / 3))
+        fig, axes = plt.subplots(nr, 3, figsize=(13, 3.4 * nr), squeeze=False, sharex=True)
+        for ax, t in zip(axes.flat, tg):
             dt_ = d0[d0.target == t]
-            ref_mu = curves(dt_[dt_[lab] == ref])[0] if ref in levels else None
-            for i, lev in enumerate(levels):
-                ax = axes[i, j]
+            for lev in levels:
                 dl = dt_[dt_[lab] == lev]
                 if dl.empty:
                     continue
                 mu, half = curves(dl)
-                ax.plot(mu.index, mu.values, color=colors[lev], lw=1.5)
+                ax.plot(mu.index, mu.values, color=colors[lev], lw=1.6, label=str(lev))
                 ax.fill_between(mu.index, mu - half, mu + half, color=colors[lev], alpha=0.2, lw=0)
-                if ref_mu is not None and lev != ref:
-                    ax.plot(ref_mu.index, ref_mu.values, color="0.4", ls="--", lw=0.9)
-                ax.axhline(0, color="k", lw=0.4), ax.axvline(0, color="k", lw=0.4)
-                ax.tick_params(labelsize=7)
-                if i == 0:
-                    nv = m0[m0.target == t]["n_voxels"].median()
-                    ax.set_title(f"{_roi_label(t)} ({nv:.0f} vox)", fontsize=9)
-                if j == 0:
-                    ax.set_ylabel(f"{lev}\n% signal change", fontsize=8)
-                if i == len(levels) - 1:
-                    ax.set_xlabel("time (s)", fontsize=8)
-        fig.suptitle(f"group (n={n_sub}) HRF task (FIR), {grid.get('title', grid['name'])}: response by {lab}"
-                     + ("; shaded: 95% CI over subjects" if n_sub > 1 else "")
-                     + (f"; dashed: {ref}" if ref in levels else ""), fontsize=11)
+            ax.axhline(0, color="k", lw=0.4), ax.axvline(0, color="k", lw=0.4)
+            nv = m0[m0.target == t]["n_voxels"].median()
+            ax.set_title(f"{_roi_label(t)} ({nv:.0f} voxels)", fontsize=10)
+        for ax in axes.flat[len(tg):]:
+            ax.axis("off")
+        for ax in axes[-1]:
+            ax.set_xlabel("time from onset (s)")
+        for ax in axes[:, 0]:
+            ax.set_ylabel("% signal change")
+        axes.flat[0].legend(fontsize=8, frameon=False)
+        fig.suptitle(f"group (n={n_sub}) {what}, {grid.get('title', grid['name'])}: response by {lab}"
+                     + ("; shaded: 95% CI over subjects" if n_sub > 1 else ""), fontsize=11)
         fig.tight_layout()
-        fig.savefig(f"{pre}_hrf_by-{lab}.png", dpi=110)
+        fig.savefig(f"{pre}{tag}_hrf_by-{lab}.png", dpi=110)
         plt.close(fig)
         # metrics by dose
         mets = [("peak", "peak (% signal change)"), ("time_to_peak", "time to peak (s)"), ("fwhm", "FWHM (s)"),
@@ -1793,11 +1802,11 @@ def plot_roi_hrf(tc: pd.DataFrame, mt: pd.DataFrame, settings: dict, cfg: dict |
                     ax.set_title(_roi_label(t), fontsize=10)
                 if j == 0:
                     ax.set_ylabel(ttl, fontsize=8)
-        fig.suptitle(f"group (n={n_sub}) HRF task (FIR), {grid.get('title', grid['name'])}: HRF metrics by {lab} "
+        fig.suptitle(f"group (n={n_sub}) {what}, {grid.get('title', grid['name'])}: HRF metrics by {lab} "
                      f"(mean +- SEM; grey = subjects" + (f"; p: paired t vs {ref}, uncorrected)" if ref else ")"),
                      fontsize=11)
         fig.tight_layout()
-        fig.savefig(f"{pre}_hrf_metrics.png", dpi=110)
+        fig.savefig(f"{pre}{tag}_hrf_metrics.png", dpi=110)
         plt.close(fig)
 
 # ---------------------------------------------------------------------------

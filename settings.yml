@@ -41,6 +41,32 @@ tasks:
     stimdur: 1.6
     conditions:
       stim: [[0.0, 1.6]]
+    # Region targets of the HRF task (replace the top-level brain / cortex / top-500 targets for this task):
+    # Wang ROIs, voxels with session-average HRF-task FIR cvR2 >= 0.025 or the 50 best (selected on the HRF task
+    # itself: mildly circular for the HRF amplitude), averaged before fitting (region FIR fit; for FIR identical to
+    # averaging the voxel fits); 'lv': local vein exclusion first.
+    roi_grids:
+      - {name: wang, title: "Wang ROIs, averaged before fitting", targets: [V1_before, V2_before, V3_before, hV4_before, V3AB_before, LO_before, TO_before, VO_before, IPS_before]}
+      - {name: wanglv, title: "Wang ROIs, averaged before fitting, local vein exclusion", targets: [V1lv_before, V2lv_before, V3lv_before, hV4lv_before, V3ABlv_before, LOlv_before, TOlv_before, VOlv_before, IPSlv_before]}
+    targets:
+      - {name: V1_before, selection: threshold_topk, roi: V1, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, aggregation: average_before}
+      - {name: V2_before, selection: threshold_topk, roi: V2, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, aggregation: average_before}
+      - {name: V3_before, selection: threshold_topk, roi: V3, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, aggregation: average_before}
+      - {name: hV4_before, selection: threshold_topk, roi: hV4, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, aggregation: average_before}
+      - {name: V3AB_before, selection: threshold_topk, roi: V3AB, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, aggregation: average_before}
+      - {name: LO_before, selection: threshold_topk, roi: LO, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, aggregation: average_before}
+      - {name: TO_before, selection: threshold_topk, roi: TO, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, aggregation: average_before}
+      - {name: VO_before, selection: threshold_topk, roi: VO, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, aggregation: average_before}
+      - {name: IPS_before, selection: threshold_topk, roi: IPS, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, aggregation: average_before}
+      - {name: V1lv_before, selection: threshold_topk, roi: V1, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, exclude_low_intensity: 20, low_intensity_reference: local, low_intensity_source: all_sessions, aggregation: average_before}
+      - {name: V2lv_before, selection: threshold_topk, roi: V2, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, exclude_low_intensity: 20, low_intensity_reference: local, low_intensity_source: all_sessions, aggregation: average_before}
+      - {name: V3lv_before, selection: threshold_topk, roi: V3, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, exclude_low_intensity: 20, low_intensity_reference: local, low_intensity_source: all_sessions, aggregation: average_before}
+      - {name: hV4lv_before, selection: threshold_topk, roi: hV4, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, exclude_low_intensity: 20, low_intensity_reference: local, low_intensity_source: all_sessions, aggregation: average_before}
+      - {name: V3ABlv_before, selection: threshold_topk, roi: V3AB, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, exclude_low_intensity: 20, low_intensity_reference: local, low_intensity_source: all_sessions, aggregation: average_before}
+      - {name: LOlv_before, selection: threshold_topk, roi: LO, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, exclude_low_intensity: 20, low_intensity_reference: local, low_intensity_source: all_sessions, aggregation: average_before}
+      - {name: TOlv_before, selection: threshold_topk, roi: TO, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, exclude_low_intensity: 20, low_intensity_reference: local, low_intensity_source: all_sessions, aggregation: average_before}
+      - {name: VOlv_before, selection: threshold_topk, roi: VO, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, exclude_low_intensity: 20, low_intensity_reference: local, low_intensity_source: all_sessions, aggregation: average_before}
+      - {name: IPSlv_before, selection: threshold_topk, roi: IPS, metric: fir_cvr2, metric_task: HRF, metric_source: all_sessions, thr: 0.025, k: 50, exclude_low_intensity: 20, low_intensity_reference: local, low_intensity_source: all_sessions, aggregation: average_before}
   CTS:
     stimdur: 0.267                 # GLMsingle takes one duration for all conditions (legacy script: 267 ms)
     conditions:                    # dur_N = N frames at 120 Hz
