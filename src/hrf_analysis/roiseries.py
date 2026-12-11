@@ -194,8 +194,12 @@ def run_roiseries(settings: dict, sub) -> list:
         log.info("%s %s: region time series for %d targets", sub, ses, len(targets))
 
     tab = pd.DataFrame(rows)
-    tab.to_csv(out_dir(settings, "summary", sub) / f"{sub}_task-{settings['data']['task']}_desc-roiseries.tsv",
-               sep="\t", index=False)
+    out_tab = out_dir(settings, "summary", sub) / f"{sub}_task-{settings['data']['task']}_desc-roiseries.tsv"
+    if tab.empty:
+        log.warning("%s: no region targets resolved (ROI masks missing?): no region time series", sub)
+        out_tab.unlink(missing_ok=True)
+        return []
+    tab.to_csv(out_tab, sep="\t", index=False)
     fig_dir = out_dir(settings, "figures", sub) / f"{sub}_roiseries"
     fig_dir.mkdir(parents=True, exist_ok=True)
     single = sorted([c for c in all_names if len(settings["data"]["conditions"][c]) == 1],

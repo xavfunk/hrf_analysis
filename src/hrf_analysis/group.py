@@ -2070,7 +2070,20 @@ def plot_run_r2(settings: dict, cfg: dict | None, fig_dir) -> None:
     if not files:
         log.info("no roiseries tables for %s: no per-run R2 figure", task)
         return
-    rs = pd.concat([pd.read_csv(f, sep="\t") for f in files], ignore_index=True)
+    tabs = []
+    for f in files:
+        try:
+            t = pd.read_csv(f, sep="\t")
+        except pd.errors.EmptyDataError:
+            t = pd.DataFrame()
+        if t.empty:
+            log.warning("%s is empty (no region targets for that subject), skipped", f.name)
+            continue
+        tabs.append(t)
+    if not tabs:
+        log.info("no non-empty roiseries tables for %s: no per-run R2 figure", task)
+        return
+    rs = pd.concat(tabs, ignore_index=True)
     rs["dose"] = rs["dose"].astype(str)
     n_sub = rs["sub"].nunique()
     default = ["r2_fir", "r2_twostage"] if "r2_twostage" in rs else ["r2_fir", "r2_doublegamma"]
