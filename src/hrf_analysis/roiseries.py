@@ -13,7 +13,8 @@ from that fit, no refit to the time series), convolved with the stimulus events.
 
 Stimulus onsets are marked below each run (colour = duration). One figure per target:
 ``figures/sub-XX/sub-XX_roiseries/sub-XX_task-CTS_target-<target>_timeseries.png`` (rows = runs, columns = sessions)
-and a table of the R2 of each prediction per run (``summary/sub-XX/…_desc-roiseries.tsv``).
+and a table of the R2 of each prediction per run (``summary/sub-XX/…_desc-roiseries.tsv``), plus ``cvr2_*``: the
+same models fitted without that run (leave-one-run-out within the session) and evaluated on it.
 """
 
 from __future__ import annotations
@@ -55,6 +56,21 @@ def _cts_betas(settings, betas: np.ndarray, names: list, pulses: dict, h: np.nda
     out = np.zeros(len(names))
     out[use] = f["g"][0] * S[i] / unit[use]
     return out, f
+
+
+def _held_out(X: np.ndarray, run_idx: np.ndarray, nuis_cols: list, k: int, y: np.ndarray, pred_fn) -> float:
+    """cvR2 of run k: ``pred_fn(train betas) -> task prediction of the whole session``; data and prediction of run
+    k projected off run k's nuisance columns (as fir.fit)."""
+    train, test = run_idx != k, run_idx == k
+    b = np.linalg.pinv(X[train]) @ y[train]
+    pred = pred_fn(b)
+    if pred is None:
+        return np.nan
+    N = X[test][:, nuis_cols[k]]
+    R = np.eye(int(test.sum())) - N @ np.linalg.pinv(N)
+    yt, pt = R @ y[test], R @ pred[test]
+    ss = ((yt - yt.mean()) ** 2).sum()
+    return float(1 - ((yt - pt) ** 2).sum() / ss) if ss > 0 else np.nan
 
 
 def run_roiseries(settings: dict, sub) -> list:
@@ -134,6 +150,31 @@ def run_roiseries(settings: dict, sub) -> list:
                 if cb is not None:
                     cts_pred = Xc @ cb[0]
                     info = {"tau_ms": float(cb[1]["tau"][0]), "sigma": float(cb[1]["sigma"][0])}
+            # leave-one-run-out cvR2 per held-out run
+            nf = fdes.n_fir
+            cv_fir = [_held_out(fdes.X, fdes.run_idx, fdes.nuis_cols, k, y_reg[:, j],
+                                lambda b_: fdes.X[:, :nf] @ b_[:nf]) for k in range(len(sess.designs))]
+            cv_ts, cv_cts = [np.nan] * len(cv_fir), [np.nan] * len(cv_fir)
+            if hrf_mode:
+                stimdur = float(settings["data"]["stimdur"])
+
+                def dg_pred(b_):      # double gamma fitted to the training runs' FIR curve -> stimulus regressor
+                    i_, _, a_, _, _, _ = _dg_fit(fdes.times, b_[:nf], stimdur, dt)
+                    return np.vstack(condition_regressors(sess, settings, gbank[i_], names, pulses, dt))[:, 0] * a_
+
+                cv_ts = [_held_out(fdes.X, fdes.run_idx, fdes.nuis_cols, k, y_reg[:, j], dg_pred)
+                         for k in range(len(sess.designs))]
+            elif ts_pred is not None:
+                nc = len(names)
+                cv_ts = [_held_out(des.X, des.run_idx, des.nuis_cols, k, y_reg[:, j], lambda b_: Xc @ b_[:nc])
+                         for k in range(len(sess.designs))]
+
+                def cts_pred_fn(b_):
+                    c_ = _cts_betas(settings, b_[:nc], names, pulses, bank[g], dt)
+                    return None if c_ is None else Xc @ c_[0]
+
+                cv_cts = [_held_out(des.X, des.run_idx, des.nuis_cols, k, y_reg[:, j], cts_pred_fn)
+                          for k in range(len(sess.designs))]
             runs = []
             for k in range(len(sess.designs)):
                 sl = slice(bounds[k], bounds[k + 1])
@@ -146,7 +187,9 @@ def run_roiseries(settings: dict, sub) -> list:
                              "cts": None if cts_pred is None else cts_pred[sl], "onsets": ons})
                 rows.append({"sub": sub, "ses": ses, "dose": doses.get(ses, ""), "target": t.name,
                              "run": sess.runs[k], "n_voxels": t.n_voxels, "r2_fir": r2(fir_pred[:, j]),
-                             ts_col: r2(ts_pred), **({} if hrf_mode else {"r2_ctsmodel": r2(cts_pred)}), **info})
+                             ts_col: r2(ts_pred), **({} if hrf_mode else {"r2_ctsmodel": r2(cts_pred)}),
+                             "cvr2_fir": cv_fir[k], ts_col.replace("r2_", "cvr2_"): cv_ts[k],
+                             **({} if hrf_mode else {"cvr2_ctsmodel": cv_cts[k]}), **info})
             data.setdefault(t.name, {})[ses] = {"runs": runs, "n_voxels": t.n_voxels, **info}
         log.info("%s %s: region time series for %d targets", sub, ses, len(targets))
 

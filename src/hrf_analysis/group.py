@@ -484,6 +484,7 @@ def run_group(settings: dict) -> None:
             plot_subadditivity(sat, settings, cfg if label else None, fig_dir, n_sub)
         if len(rel):
             plot_relative(rel, settings, cfg if label else None, fig_dir, n_sub)
+        plot_run_r2(settings, cfg if label else None, fig_dir)
     elif settings.get("roi_grids"):                          # HRF task: its own region fits (FIR)
         if "fir" in set(tc.stream):
             plot_roi_hrf(tc, mt, settings, cfg if label else None, fig_dir, n_sub, stream="fir", condition=names[0])
@@ -493,6 +494,7 @@ def run_group(settings: dict) -> None:
                 plot_hrf_fit_params(fits, settings, cfg if label else None, fig_dir, n_sub)
                 plot_subject_hrf(tc, fits, settings, cfg if label else None, names[0])
                 plot_group_hrf_fits(tc, settings, cfg if label else None, fig_dir, n_sub, names[0])
+        plot_run_r2(settings, cfg if label else None, fig_dir)
     log.info("group figures for %d targets -> %s", len(targets), fig_dir)
     if ((settings["paths"]["output"] / "durationmaps").exists() and "durationmaps" in settings
             and task == (settings.get("twostage") or {}).get("target_task", "CTS")):   # duration maps: CTS only
@@ -2048,6 +2050,67 @@ def plot_group_hrf_fits(tc: pd.DataFrame, settings: dict, cfg: dict | None, fig_
             fig.tight_layout()
             fig.savefig(fig_dir / f"group_task-{task}_grid-{grid['name']}_hrf_{kind}.png", dpi=110)
             plt.close(fig)
+
+
+# ---------------------------------------------------------------------------
+# Per-run R2 of the region fits (from the roiseries step)
+# ---------------------------------------------------------------------------
+RUN_R2 = [("r2_fir", "FIR"), ("r2_twostage", "two-stage"), ("r2_ctsmodel", "CTS model (taken back)"),
+          ("r2_doublegamma", "double gamma (taken back)")]
+
+
+def plot_run_r2(settings: dict, cfg: dict | None, fig_dir) -> None:
+    """Per roi_grid: R2 of each run (data with nuisance removed vs the model's task prediction), one point per run of
+    every subject, coloured by dose, x = ROIs; one panel per method (``group.run_r2_methods``, default FIR and
+    two-stage for CTS, FIR and double gamma for HRF); black ticks: median per ROI and dose.
+    Input: summary/sub-XX/…_desc-roiseries.tsv (roiseries step)."""
+    plt = _plt()
+    task = settings["data"]["task"]
+    files = sorted((settings["paths"]["output"] / "summary").glob(f"sub-*/sub-*_task-{task}_desc-roiseries.tsv"))
+    if not files:
+        log.info("no roiseries tables for %s: no per-run R2 figure", task)
+        return
+    rs = pd.concat([pd.read_csv(f, sep="\t") for f in files], ignore_index=True)
+    rs["dose"] = rs["dose"].astype(str)
+    n_sub = rs["sub"].nunique()
+    default = ["r2_fir", "r2_twostage"] if "r2_twostage" in rs else ["r2_fir", "r2_doublegamma"]
+    want = (settings.get("group") or {}).get("run_r2_methods") or default
+    levels = [lv for lv in (cfg["order"] if cfg else sorted(rs.dose.unique())) if lv in set(rs.dose)]
+    colors = _condition_colors(levels)
+    rng = np.random.default_rng(0)
+    for (grid, kind) in [(g_, k_) for g_ in settings.get("roi_grids") or [] for k_ in ("r2", "cvr2")]:
+        methods = [(c.replace("r2_", f"{kind}_", 1), lab) for c, lab in RUN_R2
+                   if c in want and c.replace("r2_", f"{kind}_", 1) in rs]
+        tg = [t for t in grid["targets"] if t in set(rs.target)]
+        if not tg or not methods:
+            continue
+        fig, axes = plt.subplots(len(methods), 1, figsize=(max(8, 1.25 * len(tg)), 3.0 * len(methods)), squeeze=False,
+                                 sharey=True)
+        for i, (col, lab) in enumerate(methods):
+            ax = axes[i, 0]
+            for j, t in enumerate(tg):
+                for k, lev in enumerate(levels):
+                    v = rs[(rs.target == t) & (rs.dose == lev)][col].dropna().to_numpy()
+                    if not len(v):
+                        continue
+                    x0 = j + (k - (len(levels) - 1) / 2) * 0.25
+                    ax.scatter(x0 + rng.uniform(-0.07, 0.07, len(v)), v, s=9, color=colors[lev], alpha=0.7,
+                               edgecolors="none", label=str(lev) if j == 0 else None)
+                    ax.plot([x0 - 0.1, x0 + 0.1], [np.median(v)] * 2, color="k", lw=1.5)
+            ax.axhline(0, color="k", lw=0.5)
+            ax.set_xticks(range(len(tg)), [_roi_label(t) for t in tg])
+            ax.set_ylabel(f"{lab}\n{'cvR2 (held-out run)' if kind == 'cvr2' else 'R2'} per run", fontsize=9)
+            if i == 0:
+                ax.legend(fontsize=7, frameon=False, ncol=len(levels), loc="upper right")
+        n_runs = rs[rs.target == tg[0]].groupby("sub").size().median()
+        what = ("leave-one-run-out cvR2 of the region fits (fitted without the run, evaluated on it)" if kind == "cvr2"
+                else "R2 of the region fits per run")
+        fig.suptitle(f"group (n={n_sub}) {task} {grid.get('title', grid['name'])}: {what}\n"
+                     f"(data with nuisance removed; one point per run, median {n_runs:.0f} runs per subject over all "
+                     f"sessions; black: median per ROI and dose)", fontsize=10)
+        fig.tight_layout()
+        fig.savefig(fig_dir / f"group_task-{task}_grid-{grid['name']}_run_{kind}.png", dpi=110)
+        plt.close(fig)
 
 # ---------------------------------------------------------------------------
 # Dose effects on CTS vs dose effects on the HRF (same voxels)

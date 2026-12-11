@@ -450,7 +450,9 @@ def _roi_volume(settings: dict, sub: str, roi: str, cache: dict) -> np.ndarray |
 
 
 def render_roi_overview(settings: dict, subs: list, cortex, out_root: Path) -> Path | None:
-    """All subjects' ROIs (flatmaps.roi_overview.rois, outlines + labels) on their HRF-task FIR cvR2 flatmap."""
+    """All subjects' ROIs (flatmaps.roi_overview.rois, outlines + labels) on their HRF-task FIR cvR2 flatmap: one
+    group figure (figures/group/group_flatmaps_ROIs_HRFcvR2.png) and one file per participant
+    (figures/sub-XX/sub-XX_flatmaps/sub-XX_HRF_FIR_cvR2_wang_rois.png)."""
     import matplotlib.pyplot as plt
     from matplotlib.cm import ScalarMappable
     from matplotlib.colors import Normalize
@@ -506,6 +508,17 @@ def render_roi_overview(settings: dict, subs: list, cortex, out_root: Path) -> P
                         color="white", fontsize=int(o.get("label_size", 12)), fontweight="bold", ha="center",
                         va="center", bbox=dict(boxstyle="round,pad=0.12", fc="black", alpha=0.55, lw=0))
         tiles.append((sub, _fig_to_array(fig)))
+        # the same map as its own file per participant, with title and colorbar
+        fig.suptitle(f"{sub}  HRF-task FIR cvR2 (mean over sessions, >= {thr}) with Wang et al. (2015) ROIs",
+                     color="k", fontsize=11)
+        cax = fig.add_axes([0.4, 0.06, 0.2, 0.02])
+        cb = fig.colorbar(ScalarMappable(norm=Normalize(thr, vmax), cmap=o.get("cmap", "hot")), cax=cax,
+                          orientation="horizontal")
+        cb.ax.tick_params(labelsize=8)
+        sdir = out_dir(settings, "figures", sub) / f"{sub}_flatmaps"
+        sdir.mkdir(parents=True, exist_ok=True)
+        fig.savefig(sdir / f"{sub}_HRF_FIR_cvR2_wang_rois.png", dpi=int(c.get("dpi", 100)), facecolor="white",
+                    bbox_inches="tight")
         plt.close(fig)
         log.info("ROI overview: %s (%d ROIs)", sub, len(found))
     if not tiles:
