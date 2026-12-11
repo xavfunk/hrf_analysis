@@ -479,6 +479,7 @@ def run_group(settings: dict) -> None:
                                            f"group (n={n_sub}) {task} {t}", by=label, order=cfg["order"])
     if settings.get("roi_grids"):
         plot_roi_grids(tc, mt, zt, plaw, settings, cfg if label else None, fig_dir, n_sub)
+        plot_roi_hrf(tc, mt, settings, cfg if label else None, fig_dir, n_sub)
         if len(sat):
             plot_subadditivity(sat, settings, cfg if label else None, fig_dir, n_sub)
         if len(rel):
@@ -1692,6 +1693,111 @@ def plot_relative(rel: pd.DataFrame, settings: dict, cfg: dict | None, fig_dir, 
                      f"mean +- SEM over subjects; open: {', '.join(multi)}; dashed: linear summation)", fontsize=10)
         fig.tight_layout()
         fig.savefig(fig_dir / f"group_task-{task}_grid-{grid['name']}_measure-{measure}_relative.png", dpi=110)
+        plt.close(fig)
+
+
+# ---------------------------------------------------------------------------
+# HRF task in the ROI grids (stream hrftask_fir: HRF-task FIR over exactly the target's voxels, per session)
+# ---------------------------------------------------------------------------
+def plot_roi_hrf(tc: pd.DataFrame, mt: pd.DataFrame, settings: dict, cfg: dict | None, fig_dir, n_sub: int) -> None:
+    """Per roi_grid: ``…_hrf_by-<dose>.png`` (rows = doses, columns = ROIs; group-mean HRF-task response with 95 % CI
+    over subjects, placebo dashed for reference) and ``…_hrf_metrics.png`` (peak, time to peak, FWHM, undershoot by
+    dose; mean +- SEM, subjects grey, paired t vs the reference dose). The voxels are those of the CTS targets; when
+    those were selected on HRF-task cvR2, the HRF amplitude is mildly circular (shapes and dose differences much less)."""
+    from scipy import stats
+
+    plt = _plt()
+    task = settings["data"]["task"]
+    stream, agg = "hrftask_fir", "average_before"
+    d0 = tc[(tc.stream == stream) & (tc.aggregation == agg) & (tc.fold == "all")]
+    m0 = mt[(mt.stream == stream) & (mt.aggregation == agg)]
+    if d0.empty:
+        return
+    label = cfg["label"] if cfg else None
+    lab = label or "level"
+    if not label:
+        d0, m0 = d0.assign(level="all"), m0.assign(level="all")
+    levels = [lv for lv in (cfg["order"] if cfg else ["all"]) if lv in set(d0[lab].dropna())]
+    ref = cfg["reference"] if cfg else None
+    colors = _condition_colors(levels)
+
+    def curves(d):
+        subj = d.groupby(["sub", "time"])["value"].mean().unstack("time")
+        mu, n = subj.mean(0), subj.notna().sum(0)
+        half = (stats.t.ppf(0.975, np.maximum(n - 1, 1)) * subj.std(0, ddof=1) / np.sqrt(n)).where(n > 1)
+        return mu, half
+
+    for grid in settings["roi_grids"]:
+        tg = [t for t in grid["targets"] if t in set(d0.target)]
+        if not tg:
+            continue
+        pre = fig_dir / f"group_task-{task}_grid-{grid['name']}"
+        fig, axes = plt.subplots(len(levels), len(tg), figsize=(2.6 * len(tg), 2.3 * len(levels)), squeeze=False,
+                                 sharex=True, sharey="col")
+        for j, t in enumerate(tg):
+            dt_ = d0[d0.target == t]
+            ref_mu = curves(dt_[dt_[lab] == ref])[0] if ref in levels else None
+            for i, lev in enumerate(levels):
+                ax = axes[i, j]
+                dl = dt_[dt_[lab] == lev]
+                if dl.empty:
+                    continue
+                mu, half = curves(dl)
+                ax.plot(mu.index, mu.values, color=colors[lev], lw=1.5)
+                ax.fill_between(mu.index, mu - half, mu + half, color=colors[lev], alpha=0.2, lw=0)
+                if ref_mu is not None and lev != ref:
+                    ax.plot(ref_mu.index, ref_mu.values, color="0.4", ls="--", lw=0.9)
+                ax.axhline(0, color="k", lw=0.4), ax.axvline(0, color="k", lw=0.4)
+                ax.tick_params(labelsize=7)
+                if i == 0:
+                    nv = m0[m0.target == t]["n_voxels"].median()
+                    ax.set_title(f"{_roi_label(t)} ({nv:.0f} vox)", fontsize=9)
+                if j == 0:
+                    ax.set_ylabel(f"{lev}\n% signal change", fontsize=8)
+                if i == len(levels) - 1:
+                    ax.set_xlabel("time (s)", fontsize=8)
+        fig.suptitle(f"group (n={n_sub}) HRF task (FIR), {grid.get('title', grid['name'])}: response by {lab}"
+                     + ("; shaded: 95% CI over subjects" if n_sub > 1 else "")
+                     + (f"; dashed: {ref}" if ref in levels else ""), fontsize=11)
+        fig.tight_layout()
+        fig.savefig(f"{pre}_hrf_by-{lab}.png", dpi=110)
+        plt.close(fig)
+        # metrics by dose
+        mets = [("peak", "peak (% signal change)"), ("time_to_peak", "time to peak (s)"), ("fwhm", "FWHM (s)"),
+                ("undershoot", "undershoot (% signal change)")]
+        fig, axes = plt.subplots(len(mets), len(tg), figsize=(2.3 * len(tg), 2.2 * len(mets)), squeeze=False,
+                                 sharey="row")
+        x = {lv: k for k, lv in enumerate(levels)}
+        for j, t in enumerate(tg):
+            mt_ = m0[m0.target == t]
+            for i, (col, ttl) in enumerate(mets):
+                ax = axes[i, j]
+                w = mt_.pivot_table(index="sub", columns=lab, values=col).reindex(columns=levels)
+                for _, row in w.iterrows():
+                    ax.plot(range(len(levels)), row.values, color="0.75", lw=0.8, marker="o", ms=2.5, zorder=1)
+                for lv in levels:
+                    v = w[lv].dropna()
+                    if not len(v):
+                        continue
+                    ax.errorbar(x[lv], v.mean(), yerr=v.std(ddof=1) / np.sqrt(len(v)) if len(v) > 1 else None,
+                                color=colors[lv], marker="s", ms=6, capsize=3, lw=1.5, zorder=3)
+                    if ref and lv != ref and ref in w:
+                        pr = w[[lv, ref]].dropna()
+                        if len(pr) > 2:
+                            ax.annotate(f"p={stats.ttest_rel(pr[lv], pr[ref]).pvalue:.2g}", (x[lv], 1.0),
+                                        xycoords=("data", "axes fraction"), ha="center", va="top", fontsize=6)
+                ax.set_xticks(range(len(levels)), levels, fontsize=7)
+                ax.set_xlim(-0.5, len(levels) - 0.5)
+                ax.tick_params(labelsize=7)
+                if i == 0:
+                    ax.set_title(_roi_label(t), fontsize=10)
+                if j == 0:
+                    ax.set_ylabel(ttl, fontsize=8)
+        fig.suptitle(f"group (n={n_sub}) HRF task (FIR), {grid.get('title', grid['name'])}: HRF metrics by {lab} "
+                     f"(mean +- SEM; grey = subjects" + (f"; p: paired t vs {ref}, uncorrected)" if ref else ")"),
+                     fontsize=11)
+        fig.tight_layout()
+        fig.savefig(f"{pre}_hrf_metrics.png", dpi=110)
         plt.close(fig)
 
 # ---------------------------------------------------------------------------
