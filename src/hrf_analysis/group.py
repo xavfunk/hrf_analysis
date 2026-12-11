@@ -487,6 +487,12 @@ def run_group(settings: dict) -> None:
     elif settings.get("roi_grids"):                          # HRF task: its own region fits (FIR)
         if "fir" in set(tc.stream):
             plot_roi_hrf(tc, mt, settings, cfg if label else None, fig_dir, n_sub, stream="fir", condition=names[0])
+            fits = hrf_fit_table(tc, settings, label, names[0])
+            if len(fits):
+                fits.to_csv(gd / f"group_task-{task}_desc-hrffits.tsv", sep="\t", index=False)
+                plot_hrf_fit_params(fits, settings, cfg if label else None, fig_dir, n_sub)
+                plot_subject_hrf(tc, fits, settings, cfg if label else None, names[0])
+                plot_group_hrf_fits(tc, settings, cfg if label else None, fig_dir, n_sub, names[0])
     log.info("group figures for %d targets -> %s", len(targets), fig_dir)
     if ((settings["paths"]["output"] / "durationmaps").exists() and "durationmaps" in settings
             and task == (settings.get("twostage") or {}).get("target_task", "CTS")):   # duration maps: CTS only
@@ -1297,7 +1303,7 @@ def plot_roi_grids(tc: pd.DataFrame, mt: pd.DataFrame, zt: pd.DataFrame, pl: pd.
                                  ls="--" if npulse.get(c, 1) != 1 else "-", lw=1.4)
                     ax.plot(m.index, m.values, label=c, **style)
                 nv = mt[(mt.target == t) & (mt.stream == stream)]["n_voxels"].median()
-                ax.set_title(f"{_roi_label(t)} ({nv:.0f} voxels)", fontsize=10)
+                ax.set_title(f"{_roi_label(t)} (median {nv:.0f} voxels over subjects)", fontsize=10)
                 ax.axhline(0, color="k", lw=0.5), ax.axvline(0, color="k", lw=0.5)
             for ax in axes.flat[len(tg):]:
                 ax.axis("off")
@@ -1758,7 +1764,7 @@ def plot_roi_hrf(tc: pd.DataFrame, mt: pd.DataFrame, settings: dict, cfg: dict |
                 ax.fill_between(mu.index, mu - half, mu + half, color=colors[lev], alpha=0.2, lw=0)
             ax.axhline(0, color="k", lw=0.4), ax.axvline(0, color="k", lw=0.4)
             nv = m0[m0.target == t]["n_voxels"].median()
-            ax.set_title(f"{_roi_label(t)} ({nv:.0f} voxels)", fontsize=10)
+            ax.set_title(f"{_roi_label(t)} (median {nv:.0f} voxels over subjects)", fontsize=10)
         for ax in axes.flat[len(tg):]:
             ax.axis("off")
         for ax in axes[-1]:
@@ -1808,6 +1814,240 @@ def plot_roi_hrf(tc: pd.DataFrame, mt: pd.DataFrame, settings: dict, cfg: dict |
         fig.tight_layout()
         fig.savefig(f"{pre}{tag}_hrf_metrics.png", dpi=110)
         plt.close(fig)
+
+
+# ---------------------------------------------------------------------------
+# HRF task: double-gamma fits of the region FIR curves (as in the two-stage model) + per-subject figures
+# ---------------------------------------------------------------------------
+def _dg_fit(times: np.ndarray, y: np.ndarray, stimdur: float, dt: float):
+    """Best double gamma (grid of twostage.gamma_bank, convolved with the stimulus) for one FIR curve; amplitude and
+    offset by least squares on t >= 0. Returns (index, r2, scale, offset, predicted curve on a fine grid, fine t)."""
+    from .twostage import fit_fir_shapes, gamma_bank, pulse_response
+
+    idx, r2 = fit_fir_shapes(times, y[:, None], dt, stimdur)
+    _, bank = gamma_bank(dt)
+    pred = pulse_response(bank[idx[0]], [[0.0, stimdur]], dt)
+    tf = np.arange(len(pred)) * dt
+    use = times >= 0
+    p = np.interp(times[use], tf, pred)
+    X = np.column_stack([p, np.ones_like(p)])
+    (a, b), *_ = np.linalg.lstsq(X, y[use], rcond=None)
+    return int(idx[0]), float(r2[0]), float(a), float(b), a * pred + b, tf
+
+
+def hrf_fit_table(tc: pd.DataFrame, settings: dict, label: str | None, condition: str) -> pd.DataFrame:
+    """Per subject x session x roi_grids target (stream fir, HRF task): double-gamma fit to the region FIR curve
+    (twostage grid: delay 3-9 s, dispersion, undershoot ratio; amplitude free), its R2 (correlation^2 on t >= 0), and the
+    time to peak of the fitted impulse HRF."""
+    from .twostage import gamma_bank
+
+    dt = float(settings["twostage"].get("dt", 0.05))
+    stimdur = float(settings["data"]["stimdur"])
+    params, bank = gamma_bank(dt)
+    tnames = {t for g in settings.get("roi_grids") or [] for t in g["targets"]}
+    d = tc[(tc.stream == "fir") & (tc.fold == "all") & (tc.condition == condition) & tc.target.isin(tnames)]
+    rows = []
+    for (sub, ses, target), g in d.groupby(["sub", "ses", "target"]):
+        g = g.sort_values("time")
+        times, y = g.time.to_numpy(float), g.value.to_numpy(float)
+        if not np.isfinite(y).all():
+            continue
+        i, r2, a, b, _, _ = _dg_fit(times, y, stimdur, dt)
+        rows.append({"sub": sub, "ses": ses, "target": target, label or "level": g[label].iloc[0] if label else "all",
+                     "delay": params[i, 0], "dispersion": params[i, 1], "undershoot_ratio": params[i, 2],
+                     "impulse_ttp": float(np.argmax(bank[i]) * dt), "fit_r2": r2, "scale": a, "offset": b})
+    return pd.DataFrame(rows)
+
+
+def plot_hrf_fit_params(fits: pd.DataFrame, settings: dict, cfg: dict | None, fig_dir, n_sub: int) -> None:
+    """Per roi_grid: double-gamma parameters by dose (rows) x ROIs (columns), like the HRF metrics figure."""
+    from scipy import stats
+
+    plt = _plt()
+    task = settings["data"]["task"]
+    label = cfg["label"] if cfg else None
+    lab = label or "level"
+    levels = [lv for lv in (cfg["order"] if cfg else ["all"]) if lv in set(fits[lab])]
+    ref = cfg["reference"] if cfg else None
+    colors = _condition_colors(levels)
+    rows_ = [("impulse_ttp", "impulse-HRF time to peak (s)"), ("delay", "delay parameter (s)"),
+             ("dispersion", "dispersion"), ("undershoot_ratio", "undershoot ratio"), ("fit_r2", "fit R2")]
+    x = {lv: k for k, lv in enumerate(levels)}
+    for grid in settings.get("roi_grids") or []:
+        tg = [t for t in grid["targets"] if t in set(fits.target)]
+        if not tg:
+            continue
+        fig, axes = plt.subplots(len(rows_), len(tg), figsize=(2.3 * len(tg), 2.1 * len(rows_)), squeeze=False,
+                                 sharey="row")
+        for j, t in enumerate(tg):
+            ft = fits[fits.target == t]
+            for i, (col, ttl) in enumerate(rows_):
+                ax = axes[i, j]
+                w = ft.pivot_table(index="sub", columns=lab, values=col).reindex(columns=levels)
+                for _, row in w.iterrows():
+                    ax.plot(range(len(levels)), row.values, color="0.75", lw=0.8, marker="o", ms=2.5, zorder=1)
+                for lv in levels:
+                    v = w[lv].dropna()
+                    if not len(v):
+                        continue
+                    ax.errorbar(x[lv], v.mean(), yerr=v.std(ddof=1) / np.sqrt(len(v)) if len(v) > 1 else None,
+                                color=colors[lv], marker="s", ms=6, capsize=3, lw=1.5, zorder=3)
+                    if ref and lv != ref and ref in w:
+                        pr = w[[lv, ref]].dropna()
+                        if len(pr) > 2:
+                            ax.annotate(f"p={stats.ttest_rel(pr[lv], pr[ref]).pvalue:.2g}", (x[lv], 1.0),
+                                        xycoords=("data", "axes fraction"), ha="center", va="top", fontsize=6)
+                ax.set_xticks(range(len(levels)), levels, fontsize=7)
+                ax.set_xlim(-0.5, len(levels) - 0.5)
+                ax.tick_params(labelsize=7)
+                if i == 0:
+                    ax.set_title(_roi_label(t), fontsize=10)
+                if j == 0:
+                    ax.set_ylabel(ttl, fontsize=8)
+        fig.suptitle(f"group (n={n_sub}) HRF task, {grid.get('title', grid['name'])}: double-gamma fit to the region FIR "
+                     f"(two-stage grid; mean +- SEM; grey = subjects" + (f"; p: paired t vs {ref}, uncorrected)" if ref
+                                                                        else ")"), fontsize=11)
+        fig.tight_layout()
+        fig.savefig(fig_dir / f"group_task-{task}_grid-{grid['name']}_hrf_doublegamma_params.png", dpi=110)
+        plt.close(fig)
+
+
+def plot_subject_hrf(tc: pd.DataFrame, fits: pd.DataFrame, settings: dict, cfg: dict | None, condition: str) -> None:
+    """Per subject and roi_grid: 3 x 3 (one panel per ROI, doses overlaid) FIR estimates (points) with
+    (a) the cubic spline the HRF measures are read from (``…_spline.png``) and (b) the fitted double gamma
+    (``…_doublegamma.png``). Sessions of the same dose are averaged (curves and fits per session, then averaged)."""
+    from scipy.interpolate import CubicSpline
+
+    plt = _plt()
+    task = settings["data"]["task"]
+    dt = float(settings["twostage"].get("dt", 0.05))
+    stimdur = float(settings["data"]["stimdur"])
+    label = cfg["label"] if cfg else None
+    lab = label or "level"
+    d = tc[(tc.stream == "fir") & (tc.fold == "all") & (tc.condition == condition)]
+    if not label:
+        d = d.assign(level="all")
+    levels = [lv for lv in (cfg["order"] if cfg else ["all"]) if lv in set(d[lab].dropna())]
+    colors = _condition_colors(levels)
+    for sub in sorted(d["sub"].unique()):
+        ds = d[d["sub"] == sub]
+        fdir = out_dir(settings, "figures", sub) / f"{sub}_hrf"
+        fdir.mkdir(parents=True, exist_ok=True)
+        for grid in settings.get("roi_grids") or []:
+            tg = [t for t in grid["targets"] if t in set(ds.target)]
+            if not tg:
+                continue
+            nr = int(np.ceil(len(tg) / 3))
+            for kind in ("spline", "doublegamma"):
+                fig, axes = plt.subplots(nr, 3, figsize=(13, 3.4 * nr), squeeze=False, sharex=True)
+                for ax, t in zip(axes.flat, tg):
+                    for lev in levels:
+                        dl = ds[(ds.target == t) & (ds[lab] == lev)]
+                        if dl.empty:
+                            continue
+                        curves, fines = [], []
+                        for _, g in dl.groupby("ses"):
+                            g = g.sort_values("time")
+                            tt, y = g.time.to_numpy(float), g.value.to_numpy(float)
+                            curves.append(y)
+                            if kind == "spline":
+                                tf = np.arange(tt[0], tt[-1] + 1e-9, 0.1)
+                                fines.append((tf, CubicSpline(tt, y)(tf)))
+                            else:
+                                _, r2, _, _, pred, tf = _dg_fit(tt, y, stimdur, dt)
+                                keep = tf <= tt[-1]
+                                fines.append((tf[keep], pred[keep]))
+                        y_m = np.mean(curves, 0)
+                        ax.plot(tt, y_m, "o", color=colors[lev], ms=3.5)
+                        tf0 = fines[0][0]
+                        yf = np.mean([np.interp(tf0, a, b) for a, b in fines], 0)
+                        lbl = str(lev)
+                        if kind == "doublegamma":
+                            fr = fits[(fits["sub"] == sub) & (fits.target == t) & (fits[lab] == lev)]
+                            if len(fr):
+                                lbl += (f": ttp {fr.impulse_ttp.mean():.2f} s, disp {fr.dispersion.mean():.1f}, "
+                                        f"u {fr.undershoot_ratio.mean():.2f}, R2 {fr.fit_r2.mean():.2f}")
+                        ax.plot(tf0, yf, color=colors[lev], lw=1.4, ls="-" if kind == "spline" else "--", label=lbl)
+                    ax.axhline(0, color="k", lw=0.4), ax.axvline(0, color="k", lw=0.4)
+                    ax.set_title(_roi_label(t), fontsize=10)
+                    ax.legend(fontsize=6 if kind == "doublegamma" else 7, frameon=False)
+                for ax in axes.flat[len(tg):]:
+                    ax.axis("off")
+                for ax in axes[-1]:
+                    ax.set_xlabel("time from onset (s)")
+                for ax in axes[:, 0]:
+                    ax.set_ylabel("% signal change")
+                what = ("cubic spline (HRF measures are read from it)" if kind == "spline"
+                        else f"double gamma fitted to t >= 0\n(stimulus {stimdur} s; ttp = impulse-HRF time to peak, "
+                             f"disp = dispersion, u = undershoot ratio; amplitude and offset free)")
+                fig.suptitle(f"{sub} HRF task (FIR), {grid.get('title', grid['name'])}: FIR estimates (points) and {what}",
+                             fontsize=11)
+                fig.tight_layout()
+                fig.savefig(fdir / f"{sub}_task-{task}_grid-{grid['name']}_hrf_{kind}.png", dpi=110)
+                plt.close(fig)
+
+
+def plot_group_hrf_fits(tc: pd.DataFrame, settings: dict, cfg: dict | None, fig_dir, n_sub: int, condition: str) -> None:
+    """Per roi_grid: 3 x 3 (one panel per ROI, doses overlaid) group-mean FIR estimates (points; each subject's sessions
+    of a dose averaged first, then the mean over subjects) with (a) the cubic spline through the group mean
+    (``…_hrf_spline.png``) and (b) the double gamma fitted to the group mean (``…_hrf_doublegamma.png``)."""
+    from scipy.interpolate import CubicSpline
+
+    from .twostage import gamma_bank
+
+    plt = _plt()
+    task = settings["data"]["task"]
+    dt = float(settings["twostage"].get("dt", 0.05))
+    stimdur = float(settings["data"]["stimdur"])
+    params, bank = gamma_bank(dt)
+    label = cfg["label"] if cfg else None
+    lab = label or "level"
+    d = tc[(tc.stream == "fir") & (tc.fold == "all") & (tc.condition == condition)]
+    if not label:
+        d = d.assign(level="all")
+    levels = [lv for lv in (cfg["order"] if cfg else ["all"]) if lv in set(d[lab].dropna())]
+    colors = _condition_colors(levels)
+    for grid in settings.get("roi_grids") or []:
+        tg = [t for t in grid["targets"] if t in set(d.target)]
+        if not tg:
+            continue
+        nr = int(np.ceil(len(tg) / 3))
+        for kind in ("spline", "doublegamma"):
+            fig, axes = plt.subplots(nr, 3, figsize=(13, 3.4 * nr), squeeze=False, sharex=True)
+            for ax, t in zip(axes.flat, tg):
+                for lev in levels:
+                    dl = d[(d.target == t) & (d[lab] == lev)]
+                    if dl.empty:
+                        continue
+                    m = dl.groupby(["sub", "time"])["value"].mean().groupby("time").mean().sort_index()
+                    tt, y = m.index.to_numpy(float), m.to_numpy(float)
+                    ax.plot(tt, y, "o", color=colors[lev], ms=3.5)
+                    if kind == "spline":
+                        tf = np.arange(tt[0], tt[-1] + 1e-9, 0.1)
+                        ax.plot(tf, CubicSpline(tt, y)(tf), color=colors[lev], lw=1.4, label=str(lev))
+                    else:
+                        i, r2, _, _, pred, tf = _dg_fit(tt, y, stimdur, dt)
+                        keep = tf <= tt[-1]
+                        ax.plot(tf[keep], pred[keep], color=colors[lev], lw=1.4, ls="--",
+                                label=f"{lev}: ttp {np.argmax(bank[i]) * dt:.2f} s, disp {params[i, 1]:.1f}, "
+                                      f"u {params[i, 2]:.2f}, R2 {r2:.2f}")
+                ax.axhline(0, color="k", lw=0.4), ax.axvline(0, color="k", lw=0.4)
+                ax.set_title(_roi_label(t), fontsize=10)
+                ax.legend(fontsize=6 if kind == "doublegamma" else 7, frameon=False)
+            for ax in axes.flat[len(tg):]:
+                ax.axis("off")
+            for ax in axes[-1]:
+                ax.set_xlabel("time from onset (s)")
+            for ax in axes[:, 0]:
+                ax.set_ylabel("% signal change")
+            what = ("cubic spline through the group mean" if kind == "spline"
+                    else f"double gamma fitted to the group mean\n(t >= 0, stimulus {stimdur} s; ttp = impulse-HRF time "
+                         f"to peak, disp = dispersion, u = undershoot ratio)")
+            fig.suptitle(f"group (n={n_sub}) HRF task (FIR), {grid.get('title', grid['name'])}: group-mean FIR (points) "
+                         f"and {what}", fontsize=11)
+            fig.tight_layout()
+            fig.savefig(fig_dir / f"group_task-{task}_grid-{grid['name']}_hrf_{kind}.png", dpi=110)
+            plt.close(fig)
 
 # ---------------------------------------------------------------------------
 # Dose effects on CTS vs dose effects on the HRF (same voxels)

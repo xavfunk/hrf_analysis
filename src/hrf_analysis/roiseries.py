@@ -8,6 +8,9 @@ series of every run (fitted nuisance removed: intercept, DCT drift, aCompCor of 
 - CTS model: the same regressors with the condition amplitudes predicted by the compressive temporal summation model
   (Zhou et al. 2018) fitted to this session's two-stage amplitudes (``durationmaps.measure``; null trial at d = 0).
 
+HRF task (one condition): FIR and the double gamma fitted to the session's region FIR curve (twostage grid, amplitude
+from that fit, no refit to the time series), convolved with the stimulus events.
+
 Stimulus onsets are marked below each run (colour = duration). One figure per target:
 ``figures/sub-XX/sub-XX_roiseries/sub-XX_task-CTS_target-<target>_timeseries.png`` (rows = runs, columns = sessions)
 and a table of the R2 of each prediction per run (``summary/sub-XX/…_desc-roiseries.tsv``).
@@ -81,6 +84,8 @@ def run_roiseries(settings: dict, sub) -> list:
 
     doses = dose_sessions(settings, sub)
     data = {}          # target -> ses -> dict(runs=[...], ...)
+    hrf_mode = len(all_names) == 1          # HRF task: FIR + double gamma (no two-stage / CTS model)
+    ts_col, ts_lab = ("r2_doublegamma", "double gamma") if hrf_mode else ("r2_twostage", "two-stage")
     rows = []
     for ses in sessions:
         sess = io.load_session(settings, sub, ses)
@@ -109,7 +114,16 @@ def run_roiseries(settings: dict, sub) -> list:
         for j, t in enumerate(targets):
             ts_pred = cts_pred = None
             info = {}
-            if reg is not None and bank is not None and t.name in set(reg.target):
+            if hrf_mode:      # HRF task: double gamma fitted to this session's region FIR curve, back into the series
+                from .group import _dg_fit
+                from .twostage import gamma_bank
+
+                i_dg, r2_dg, a_dg, _, _, _ = _dg_fit(fdes.times, B[:fdes.n_fir, j], float(settings["data"]["stimdur"]), dt)
+                _, gbank = gamma_bank(dt)
+                regs = condition_regressors(sess, settings, gbank[i_dg], names, pulses, dt)
+                ts_pred = np.vstack(regs)[:, 0] * a_dg
+                info = {"impulse_ttp": float(np.argmax(gbank[i_dg]) * dt), "dg_fit_r2": r2_dg}
+            elif reg is not None and bank is not None and t.name in set(reg.target):
                 g = int(reg.loc[reg.target == t.name, "hrf_id"].iloc[0]) - 1
                 regs = condition_regressors(sess, settings, bank[g], names, pulses, dt)
                 des = _design_for(regs, nuis)
@@ -132,7 +146,7 @@ def run_roiseries(settings: dict, sub) -> list:
                              "cts": None if cts_pred is None else cts_pred[sl], "onsets": ons})
                 rows.append({"sub": sub, "ses": ses, "dose": doses.get(ses, ""), "target": t.name,
                              "run": sess.runs[k], "n_voxels": t.n_voxels, "r2_fir": r2(fir_pred[:, j]),
-                             "r2_twostage": r2(ts_pred), "r2_ctsmodel": r2(cts_pred), **info})
+                             ts_col: r2(ts_pred), **({} if hrf_mode else {"r2_ctsmodel": r2(cts_pred)}), **info})
             data.setdefault(t.name, {})[ses] = {"runs": runs, "n_voxels": t.n_voxels, **info}
         log.info("%s %s: region time series for %d targets", sub, ses, len(targets))
 
@@ -164,15 +178,18 @@ def run_roiseries(settings: dict, sub) -> list:
                 ax.plot(tt, r["y"], color="0.55", lw=0.8, label="data (nuisance removed)")
                 ax.plot(tt, r["fir"], color="#1f4e9c", lw=1.0, label="FIR")
                 if r["twostage"] is not None:
-                    ax.plot(tt, r["twostage"], color="#15803d", lw=1.0, label="two-stage")
+                    ax.plot(tt, r["twostage"], color="#15803d", lw=1.0, label=ts_lab + (" (fitted to the FIR)"
+                                                                                       if hrf_mode else ""))
                 if r["cts"] is not None:
                     ax.plot(tt, r["cts"], color="#c2410c", lw=1.0, ls="--", label="CTS model")
                 lo = np.nanpercentile(r["y"], 1)
                 for c, on in r["onsets"].items():
                     ax.plot(on, np.full(len(on), lo - 0.6), "|", color=ccol[c], ms=6, mew=1.5)
                 t_r2 = tab[(tab.target == tname) & (tab.ses == ses) & (tab.run == r["run"])].iloc[0]
-                ax.set_title(f"{ses} ({doses.get(ses, '?')}) run {r['run']}: R2 FIR {t_r2.r2_fir:.2f}, two-stage "
-                             f"{t_r2.r2_twostage:.2f}, CTS model {t_r2.r2_ctsmodel:.2f}", fontsize=8)
+                ttl = f"{ses} ({doses.get(ses, '?')}) run {r['run']}: R2 FIR {t_r2.r2_fir:.2f}, {ts_lab} {t_r2[ts_col]:.2f}"
+                if not hrf_mode:
+                    ttl += f", CTS model {t_r2.r2_ctsmodel:.2f}"
+                ax.set_title(ttl, fontsize=8)
                 ax.axhline(0, color="k", lw=0.4)
                 if k == n_runs - 1:
                     ax.set_xlabel("time (s)")
@@ -182,10 +199,14 @@ def run_roiseries(settings: dict, sub) -> list:
         h += [plt.Line2D([], [], color=ccol[c], marker="|", ls="none", ms=8, mew=2) for c in all_names]
         lab += all_names
         fig.legend(h, lab, loc="upper center", ncol=len(lab), fontsize=8, frameon=False, bbox_to_anchor=(0.5, 1.0))
-        extra = "; ".join(f"{s}: tau {per_ses[s].get('tau_ms', np.nan):.0f} ms, sigma {per_ses[s].get('sigma', np.nan):.2g}"
-                          for s in ses_list)
+        if hrf_mode:
+            extra = "; ".join(f"{s}: impulse-HRF ttp {per_ses[s].get('impulse_ttp', np.nan):.2f} s, fit R2 "
+                              f"{per_ses[s].get('dg_fit_r2', np.nan):.2f}" for s in ses_list)
+        else:
+            extra = "; ".join(f"{s}: tau {per_ses[s].get('tau_ms', np.nan):.0f} ms, sigma "
+                              f"{per_ses[s].get('sigma', np.nan):.2g}" for s in ses_list)
         fig.suptitle(f"{sub} {tname} ({per_ses[ses_list[0]]['n_voxels']} voxels): region time series per run with "
-                     f"model predictions (CTS model: {extra})", fontsize=11, y=1.02)
+                     f"model predictions ({'double gamma' if hrf_mode else 'CTS model'}: {extra})", fontsize=11, y=1.02)
         fig.tight_layout(rect=(0, 0, 1, 0.97))
         out = fig_dir / f"{sub}_task-{settings['data']['task']}_target-{tname}_timeseries.png"
         fig.savefig(out, dpi=100, bbox_inches="tight")
