@@ -442,6 +442,11 @@ def run_group(settings: dict) -> None:
     if len(plaw):
         rel = relative_table(mt, settings, label)
         rel.to_csv(gd / f"group_task-{task}_desc-relative.tsv", sep="\t", index=False)
+    v1l = pd.DataFrame()
+    if len(plaw) and settings.get("roi_grids"):
+        v1l = v1_likeness_table(mt, settings, label)
+        if len(v1l):
+            v1l.to_csv(gd / f"group_task-{task}_desc-v1likeness.tsv", sep="\t", index=False)
     hrfch = pd.DataFrame()
     if len(plaw) and label and "hrftask_fir" in set(mt.stream):
         hrfch = hrf_change_table(mt, plaw, cfg, duration_measures(settings)[0])
@@ -484,6 +489,8 @@ def run_group(settings: dict) -> None:
             plot_subadditivity(sat, settings, cfg if label else None, fig_dir, n_sub)
         if len(rel):
             plot_relative(rel, settings, cfg if label else None, fig_dir, n_sub)
+        if len(v1l):
+            plot_v1_likeness(v1l, settings, cfg if label else None, fig_dir, n_sub)
         plot_run_r2(settings, cfg if label else None, fig_dir)
     elif settings.get("roi_grids"):                          # HRF task: its own region fits (FIR)
         if "fir" in set(tc.stream):
@@ -2124,6 +2131,128 @@ def plot_run_r2(settings: dict, cfg: dict | None, fig_dir) -> None:
         fig.tight_layout()
         fig.savefig(fig_dir / f"group_task-{task}_grid-{grid['name']}_run_{kind}.png", dpi=110)
         plt.close(fig)
+
+
+# ---------------------------------------------------------------------------
+# V1-likeness: mean over conditions of |R_roi(c) - R_V1(c)| (same subject, dose, method, measure)
+# ---------------------------------------------------------------------------
+def v1_likeness_table(mt: pd.DataFrame, settings: dict, label: str | None) -> pd.DataFrame:
+    """Per roi_grid target x stream x subject x dose x measure: ``v1_dist`` = mean over conditions of
+    |100 R(c) / R(ref) - 100 R_V1(c) / R_V1(ref)| (percentage points), each region's responses relative to its own
+    reference condition (``group.relative_reference``, default the longest single pulse, dur_64; left out of the
+    mean, it is 100 for every region). V1: the grid's target labelled ``group.v1_reference`` (default V1). Sessions
+    of the same dose are averaged within subject first; NaN where a reference response is <= 0."""
+    ref_lab = (settings.get("group") or {}).get("v1_reference", "V1")
+    rel_ref = _relative_reference(settings)
+    conds = [c for c in condition_names(settings) if c in set(mt.condition) and c != rel_ref]
+    measures = [x for x in duration_measures(settings)[1] if x in mt]
+    lab = label or "_level"
+    rows = []
+    if rel_ref is None:
+        return pd.DataFrame()
+    for grid in settings.get("roi_grids") or []:
+        ref = next((t for t in grid["targets"] if _roi_label(t) == ref_lab), None)
+        if ref is None:
+            continue
+        m = mt[mt.target.isin(grid["targets"]) & mt.condition.isin(conds + [rel_ref])
+               & (mt.aggregation != "voxel")].copy()
+        if m.empty:
+            continue
+        if not label:
+            m[lab] = "all"
+        m = m[m[lab].notna()]
+        g = m.groupby(["target", "stream", "sub", lab, "condition"], as_index=False)[measures].mean()
+        for (stream, sub, lev), d in g.groupby(["stream", "sub", lab]):
+            r0 = d[d.target == ref].set_index("condition")
+            if r0.empty:
+                continue
+            for t in grid["targets"]:
+                if t == ref:
+                    continue
+                rt = d[d.target == t].set_index("condition")
+                cs = [c for c in conds if c in rt.index and c in r0.index]
+                if not cs or rel_ref not in rt.index or rel_ref not in r0.index:
+                    continue
+                for meas in measures:
+                    na, nb = float(rt.loc[rel_ref, meas]), float(r0.loc[rel_ref, meas])
+                    if not (na > 0 and nb > 0):
+                        dist = np.nan
+                    else:
+                        a = 100 * rt.loc[cs, meas].to_numpy(float) / na
+                        b = 100 * r0.loc[cs, meas].to_numpy(float) / nb
+                        dist = float(np.nanmean(np.abs(a - b)))
+                    rows.append({"grid": grid["name"], "target": t, "reference": ref, "stream": stream, "sub": sub,
+                                 lab: lev, "measure": meas, "relative_to": rel_ref, "v1_dist": dist,
+                                 "n_conditions": len(cs)})
+    out = pd.DataFrame(rows)
+    return out.rename(columns={"_level": "level"}) if not label and len(out) else out
+
+
+def plot_v1_likeness(v1l: pd.DataFrame, settings: dict, cfg: dict | None, fig_dir, n_sub: int) -> None:
+    """Per roi_grid and measure (group.subadditivity_measures): one panel per method (group.subadditivity_streams);
+    distance to V1 of the responses relative to dur_64 (percentage points); x = ROIs + all ROIs (each subject's mean over the
+    non-V1 ROIs); doses as offset points, mean +- SEM over subjects; paired t vs the reference dose with > 2 subjects."""
+    from scipy import stats
+
+    plt = _plt()
+    task = settings["data"]["task"]
+    g_cfg = settings.get("group") or {}
+    label = cfg["label"] if cfg else None
+    lab = label or "level"
+    levels = [lv for lv in (cfg["order"] if cfg else ["all"]) if lv in set(v1l[lab])]
+    colors = _condition_colors(levels)
+    ref = cfg["reference"] if cfg else None
+    want = g_cfg.get("subadditivity_streams", ["twostage_fir", "fir"])
+    measures = [m for m in (g_cfg.get("subadditivity_measures") or [duration_measures(settings)[0]])
+                if m in set(v1l.measure)]
+    rel_ref = _relative_reference(settings)
+    col = "v1_dist"
+    for grid in settings.get("roi_grids") or []:
+        for meas in measures:
+            d0 = v1l[(v1l.grid == grid["name"]) & (v1l.measure == meas)]
+            streams = [s_ for s_ in want if s_ in set(d0.stream)]
+            tg = [t for t in grid["targets"] if t in set(d0.target)]
+            if not streams or not tg:
+                continue
+            xs = tg + ["__all__"]
+            fig, axes = plt.subplots(1, len(streams), figsize=(7.5 * len(streams), 3.6), squeeze=False, sharey=True)
+            for i, stream in enumerate(streams):
+                ds = d0[d0.stream == stream]
+                for j in (0,):
+                    ax = axes[0, i]
+                    for k, lev in enumerate(levels):
+                        dl = ds[ds[lab] == lev]
+                        per = {t: dl[dl.target == t].groupby("sub")[col].mean() for t in tg}
+                        per["__all__"] = dl.groupby(["sub", "target"])[col].mean().groupby("sub").mean()
+                        off = (k - (len(levels) - 1) / 2) * 0.12
+                        mu = [per[x].mean() for x in xs]
+                        se = [per[x].std(ddof=1) / np.sqrt(per[x].count()) if per[x].count() > 1 else np.nan
+                              for x in xs]
+                        ax.errorbar(np.arange(len(xs)) + off, mu, yerr=se, color=colors[lev], marker="o", ms=4, lw=0,
+                                    elinewidth=1, capsize=2, label=str(lev))
+                        if ref and lev != ref:
+                            dref = ds[ds[lab] == ref]
+                            for xi, x in enumerate(xs):
+                                pr = pd.concat([per[x].rename("a"), (dref[dref.target == x].groupby("sub")[col].mean()
+                                                if x != "__all__" else dref.groupby(["sub", "target"])[col].mean()
+                                                .groupby("sub").mean()).rename("b")], axis=1).dropna()
+                                if len(pr) > 2 and stats.ttest_rel(pr.a, pr.b).pvalue < 0.05:
+                                    ax.annotate("*", (xi + off, 1.0), xycoords=("data", "axes fraction"), ha="center",
+                                                va="top", color=colors[lev], fontsize=12)
+                    ax.axvline(len(tg) - 0.5, color="0.7", lw=0.8)
+                    ax.set_xticks(range(len(xs)), [_roi_label(t) for t in tg] + ["all ROIs"], fontsize=8)
+                    ax.set_ylim(bottom=0)
+                    ax.set_title(STREAM_STYLE[stream]["label"], fontsize=10)
+                    if i == 0:
+                        ax.set_ylabel(f"|%{rel_ref} - %{rel_ref} of V1|\n(percentage points)", fontsize=9)
+            axes[0, 0].legend(fontsize=7, frameon=False)
+            fig.suptitle(f"group (n={n_sub}) {task} {grid.get('title', grid['name'])}: distance to V1 of the responses "
+                         f"as % of {rel_ref} (same subject, dose and method), mean over the other conditions\n"
+                         f"measure {meas}; mean +- SEM over subjects"
+                         + (f"; *: p < 0.05 paired t vs {ref}" if ref else ""), fontsize=10)
+            fig.tight_layout()
+            fig.savefig(fig_dir / f"group_task-{task}_grid-{grid['name']}_measure-{meas}_v1likeness.png", dpi=110)
+            plt.close(fig)
 
 # ---------------------------------------------------------------------------
 # Dose effects on CTS vs dose effects on the HRF (same voxels)
