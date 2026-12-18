@@ -91,6 +91,14 @@ def collect(settings: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
         for col in cols:
             if col in df:
                 df[col] = pd.to_numeric(df[col], errors="coerce")
+    # sessions replaced via data.session_replacements (summaries written before the replacement still hold them)
+    from .config import replaced_sessions
+
+    rep = replaced_sessions(settings)
+    if rep:
+        keep = lambda df: df[~pd.Series(list(zip(df["sub"], df["ses"])), index=df.index).isin(rep)] \
+            if {"sub", "ses"} <= set(df.columns) and len(df) else df
+        tc, mt = keep(tc), keep(mt)
     # two-stage streams of HRF sources no longer in twostage.sources (e.g. glmsingle) are left out of the group step
     sources = set((settings.get("twostage") or {}).get("sources") or [])
     drop = lambda df: df[~(df["stream"].astype(str).str.startswith("twostage_")
@@ -1346,11 +1354,8 @@ def plot_roi_grids(tc: pd.DataFrame, mt: pd.DataFrame, zt: pd.DataFrame, pl: pd.
                             ax.plot(m.index, m.values, color=colr, ls="--" if npulse.get(c, 1) != 1 else "-", lw=1.1,
                                     label=c)
                             n_s = subj.notna().sum(0)
-                            if (n_s > 1).any():           # 95 % CI over subjects: mean +- t(0.975, n-1) x SEM
-                                from scipy import stats as _st
-
-                                half = (_st.t.ppf(0.975, np.maximum(n_s - 1, 1)) * subj.std(0, ddof=1)
-                                        / np.sqrt(n_s)).where(n_s > 1)
+                            if (n_s > 1).any():           # +- SEM over subjects
+                                half = (subj.std(0, ddof=1) / np.sqrt(n_s)).where(n_s > 1)
                                 ax.fill_between(m.index, m - half, m + half, color=colr, alpha=0.15, lw=0)
                         ax.axhline(0, color="k", lw=0.4), ax.axvline(0, color="k", lw=0.4)
                         if i == 0:
@@ -1364,7 +1369,7 @@ def plot_roi_grids(tc: pd.DataFrame, mt: pd.DataFrame, zt: pd.DataFrame, pl: pd.
                 fig.legend(h, lb, loc="upper center", ncol=len(lb), fontsize=8, frameon=False, bbox_to_anchor=(0.5, 0.995))
                 fig.suptitle(f"group (n={n_sub}) {task} {grid.get('title', grid['name'])}: modeled responses by {label}, "
                              f"{STREAM_STYLE[stream]['label']}"
-                             + ("; shaded: 95% CI over subjects" if n_sub > 1 else ""), fontsize=11, y=1.03)
+                             + ("; shaded: +- SEM over subjects" if n_sub > 1 else ""), fontsize=11, y=1.03)
                 fig.tight_layout(rect=(0, 0, 1, 0.96))
                 fig.savefig(f"{pre}_stream-{stream}_responses_by-{label}.png", dpi=110, bbox_inches="tight")
                 plt.close(fig)
@@ -1721,7 +1726,7 @@ def plot_relative(rel: pd.DataFrame, settings: dict, cfg: dict | None, fig_dir, 
 def plot_roi_hrf(tc: pd.DataFrame, mt: pd.DataFrame, settings: dict, cfg: dict | None, fig_dir, n_sub: int,
                  stream: str = "hrftask_fir", condition: str | None = None) -> None:
     """Per roi_grid: ``…_hrf_by-<dose>.png`` (one panel per ROI, doses overlaid; group-mean HRF-task response with
-    95 % CI over subjects) and ``…_hrf_metrics.png`` (peak, time to peak, FWHM, undershoot by
+    +- SEM over subjects) and ``…_hrf_metrics.png`` (peak, time to peak, FWHM, undershoot by
     dose; mean +- SEM, subjects grey, paired t vs the reference dose). The voxels are those of the CTS targets; when
     those were selected on HRF-task cvR2, the HRF amplitude is mildly circular (shapes and dose differences much less).
 
@@ -1751,7 +1756,7 @@ def plot_roi_hrf(tc: pd.DataFrame, mt: pd.DataFrame, settings: dict, cfg: dict |
     def curves(d):
         subj = d.groupby(["sub", "time"])["value"].mean().unstack("time")
         mu, n = subj.mean(0), subj.notna().sum(0)
-        half = (stats.t.ppf(0.975, np.maximum(n - 1, 1)) * subj.std(0, ddof=1) / np.sqrt(n)).where(n > 1)
+        half = (subj.std(0, ddof=1) / np.sqrt(n)).where(n > 1)          # +- SEM over subjects
         return mu, half
 
     for grid in settings["roi_grids"]:
@@ -1759,7 +1764,7 @@ def plot_roi_hrf(tc: pd.DataFrame, mt: pd.DataFrame, settings: dict, cfg: dict |
         if not tg:
             continue
         pre = fig_dir / f"group_task-{task}_grid-{grid['name']}"
-        # responses: one panel per region, doses overlaid (95 % CI over subjects)
+        # responses: one panel per region, doses overlaid (+- SEM over subjects)
         nr = int(np.ceil(len(tg) / 3))
         fig, axes = plt.subplots(nr, 3, figsize=(13, 3.4 * nr), squeeze=False, sharex=True)
         for ax, t in zip(axes.flat, tg):
@@ -1782,7 +1787,7 @@ def plot_roi_hrf(tc: pd.DataFrame, mt: pd.DataFrame, settings: dict, cfg: dict |
             ax.set_ylabel("% signal change")
         axes.flat[0].legend(fontsize=8, frameon=False)
         fig.suptitle(f"group (n={n_sub}) {what}, {grid.get('title', grid['name'])}: response by {lab}"
-                     + ("; shaded: 95% CI over subjects" if n_sub > 1 else ""), fontsize=11)
+                     + ("; shaded: +- SEM over subjects" if n_sub > 1 else ""), fontsize=11)
         fig.tight_layout()
         fig.savefig(f"{pre}{tag}_hrf_by-{lab}.png", dpi=110)
         plt.close(fig)

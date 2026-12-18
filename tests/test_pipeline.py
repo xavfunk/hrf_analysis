@@ -321,3 +321,17 @@ def test_threshold_topk_selector():
     assert sel(spec, Ctx(m)).sum() == (m >= 0.025).sum()            # 750 pass -> threshold
     out = sel({**spec, "thr": 0.099}, Ctx(m))                        # 10 pass -> top 100
     assert out.sum() == 100 and m[out].min() >= np.sort(m.ravel())[-100]
+
+
+def test_session_replacements(settings):
+    """data.session_replacements: the replaced session disappears from discovery."""
+    from hrf_analysis.config import discover_sessions
+
+    pairs = discover_sessions(settings, require_bold=False)
+    sub, ses = pairs[0]
+    others = [p for p in pairs if p[0] == sub and p[1] != ses]
+    if not others:
+        return
+    s = {**settings, "data": {**settings["data"], "session_replacements": {sub: {others[0][1]: ses}}}}
+    new = discover_sessions(s, require_bold=False)
+    assert (sub, ses) not in new and others[0] in new

@@ -28,6 +28,11 @@ data:
   # Design matrices have 160 rows. If the BOLD has 160 - n_dummies volumes, the first n_dummies design rows
   # are dropped; any other mismatch is an error.
   n_dummies: 4
+  # sessions repeated because of data-collection problems: {subject: {replacing session: replaced session}}; the
+  # replaced session is left out everywhere (fits, session averages, voxel selection, per-dose maps, group step)
+  session_replacements:
+    sub-12: {ses-04: ses-01}        # 10 mg
+    sub-16: {ses-04: ses-03}        # placebo
   min_mean_fraction: 0.02          # per session, voxels with mean EPI below this x brain median are dropped
   onset_shift_s: 0.0                # added to all onsets (e.g. to account for the slice-timing reference)
   exclude: {}                       # e.g. {"19": ["ses-02_run-03"]}

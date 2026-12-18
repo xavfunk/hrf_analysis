@@ -128,6 +128,7 @@ def load_settings(path: str | Path | None = None, overrides: list[str] | None = 
     settings = apply_overrides(settings, overrides)
     settings["paths"] = _resolve_paths(settings["paths"])
     settings["_source"] = str(path.resolve())
+    _check_replacement_doses(settings)
     return settings
 
 
@@ -175,8 +176,44 @@ def design_path(settings: dict, sub, ses) -> Path:
     return settings["paths"]["design_matrices"] / s / se / f"{s}_{se}_task-{task}_dms.npy"
 
 
+def replaced_sessions(settings: dict) -> set[tuple[str, str]]:
+    """(sub-XX, ses-YY) pairs replaced by another session (``data.session_replacements``:
+    {sub: {replacing session: replaced session}}), e.g. a session repeated because of data-collection problems."""
+    out = set()
+    for sub, m in ((settings.get("data") or {}).get("session_replacements") or {}).items():
+        for new, old in (m or {}).items():
+            out.add((sub_label(sub, settings), ses_label(old)))
+    return out
+
+
+def _check_replacement_doses(settings: dict) -> None:
+    """Warn if a replacing session's dose (group.conditions_file) differs from the replaced one's."""
+    import csv
+
+    reps = (settings.get("data") or {}).get("session_replacements") or {}
+    f = (settings.get("group") or {}).get("conditions_file")
+    if not reps or not f:
+        return
+    path = Path(f).expanduser()
+    path = path if path.is_absolute() else REPO_ROOT / path
+    if not path.exists():
+        return
+    with open(path, newline="") as fh:
+        rows = list(csv.reader(fh))
+    header = rows[0][1:]
+    table = {r[0].strip(): dict(zip(header, (v.strip() for v in r[1:]))) for r in rows[1:] if r}
+    for sub, m in reps.items():
+        d = table.get(sub_label(sub, settings), {})
+        for new, old in (m or {}).items():
+            a, b = d.get(ses_label(new)), d.get(ses_label(old))
+            if a != b:
+                log.warning("session_replacements %s: %s (%s) replaces %s (%s) but the doses differ",
+                            sub_label(sub, settings), ses_label(new), a, ses_label(old), b)
+
+
 def discover_sessions(settings: dict, subs=None, require_bold: bool = True) -> list[tuple[str, str]]:
-    """All (sub-XX, ses-YY) with an HRF design matrix (and, optionally, BOLD runs in aot_prep)."""
+    """All (sub-XX, ses-YY) with an HRF design matrix (and, optionally, BOLD runs in aot_prep), without the sessions
+    replaced via ``data.session_replacements``."""
     from . import io  # local import to avoid a cycle
 
     members = io.member_tasks(settings)
@@ -187,9 +224,13 @@ def discover_sessions(settings: dict, subs=None, require_bold: bool = True) -> l
     task = settings["data"]["task"]
     wanted = {sub_label(s, settings) for s in subs} if subs else None
     pairs = []
+    replaced = replaced_sessions(settings)
     for f in sorted(root.glob(f"sub-*/ses-*/sub-*_ses-*_task-{task}_dms.npy")):
         sub, ses = f.parts[-3], f.parts[-2]
         if wanted and sub not in wanted:
+            continue
+        if (sub, ses) in replaced:
+            log.debug("%s %s: replaced (data.session_replacements), skipped", sub, ses)
             continue
         import numpy as np
 
